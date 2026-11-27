@@ -87,6 +87,11 @@
 void setup() {
   bootTime = millis();
   Serial.begin(115200);
+  delay(300);
+  Serial.println();
+  Serial.println("=== T2CAN ESP32-S3-CAN-2CH ===");
+  Serial.println("CAN_1 TWAI GPIO15/16 = firmware CAN B");
+  Serial.println("CAN_2 XL2515 SPI = firmware CAN A");
   canUsbLoadMode();
   setCanTxAdministrativeHold(false);
   delay(100); // Boot settle retained for behavior compatibility; CAN startup is not held here
@@ -248,7 +253,8 @@ void setup() {
   T2CAN_SERIAL_PRINTLN("Driver-wake power detected. Starting CAN init immediately...");
 
   // ══ Init CAN A (MCP2515) ══
-  T2CAN_SERIAL_PRINTLN("[CAN A] Initializing MCP2515...");
+  T2CAN_SERIAL_PRINTLN("[CAN A] Initializing XL2515...");
+#if MCP2515_RST >= 0
   pinMode(MCP2515_RST, OUTPUT);
   digitalWrite(MCP2515_RST, HIGH);
   delay(1);
@@ -256,15 +262,16 @@ void setup() {
   delay(2);
   digitalWrite(MCP2515_RST, HIGH);
   delay(2);
+#endif
 
   SPI.begin(MCP2515_SCLK, MCP2515_MISO, MCP2515_MOSI, MCP2515_CS);
   mcpSpiStarted = true;
 
   if (!mcpInitChecked()) {
-    T2CAN_SERIAL_PRINTLN("[CAN A] MCP2515 init failed! Rebooting...");
+    T2CAN_SERIAL_PRINTLN("[CAN A] XL2515 init failed! Rebooting...");
     restartT2CanSafely();
   }
-  T2CAN_SERIAL_PRINTF("[CAN A] MCP2515 ready (500 kbps, clk=%s)\n",
+  T2CAN_SERIAL_PRINTF("[CAN A] XL2515 ready (500 kbps, clk=%s)\n",
                 (MCP_CLOCK == MCP_16MHZ) ? "16MHz" :
                 (MCP_CLOCK == MCP_8MHZ)  ? "8MHz" : "20MHz");
 

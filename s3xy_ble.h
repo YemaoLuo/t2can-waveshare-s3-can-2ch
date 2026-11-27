@@ -1550,6 +1550,22 @@ class S3xyAdvertisedCallbacks : public BLEAdvertisedDeviceCallbacks {
 };
 static S3xyAdvertisedCallbacks s3xyAdvertisedCallbacks;
 
+static bool s3xyWriteIdByte(BLERemoteCharacteristic *idChar, uint8_t value) {
+  if (!idChar) return false;
+  idChar->writeValue(&value, 1, true);
+  BLERemoteService *svc = idChar->getRemoteService();
+  BLEClient *client = svc ? svc->getClient() : nullptr;
+  return client && client->isConnected();
+}
+
+static bool s3xySecureConnected(BLEClient *client) {
+  if (!client || !client->isConnected()) return false;
+  // Arduino-ESP32 3.2 has no BLEClient::secureConnection(). Encryption is
+  // requested from ESP_GATTC_CONNECT_EVT when setEncryptionLevel() is set.
+  vTaskDelay(pdMS_TO_TICKS(400));
+  return client->isConnected();
+}
+
 static bool s3xyMapperInit() {
   if (!s3xyBluetoothMasterIsEnabled()) return false;
   // Keep compatibility with Arduino-ESP32 BLEDevice versions where init()
@@ -1571,16 +1587,17 @@ static bool s3xyMapperInit() {
   portEXIT_CRITICAL(&s3xyMux);
 #endif
 
-  BLESecurity::setCapability(ESP_IO_CAP_NONE);
-  BLESecurity::setAuthenticationMode(true, false, true);  // bond + LE Secure Connections, Just Works
-  BLESecurity::setKeySize(16);
-  BLESecurity::setInitEncryptionKey(ESP_BLE_ENC_KEY_MASK | ESP_BLE_ID_KEY_MASK);
-  BLESecurity::setRespEncryptionKey(ESP_BLE_ENC_KEY_MASK | ESP_BLE_ID_KEY_MASK);
-  // A previously bonded S3XY Button may expect encryption immediately
-  // after reconnect. Start SMP at link-up; the mapper serializes connections, so
-  // the old reason for deferring security until protected 3D49 no longer applies.
-  BLESecurity::setForceAuthentication(true);
-  BLESecurity::resetSecurity();
+  // Arduino-ESP32 3.2 BLESecurity is instance-based. Just Works + bonding.
+  // setEncryptionLevel makes the client start SMP when the link comes up.
+  {
+    static BLESecurity sec;
+    sec.setCapability(ESP_IO_CAP_NONE);
+    sec.setAuthenticationMode(ESP_LE_AUTH_REQ_SC_BOND);
+    sec.setKeySize(16);
+    sec.setInitEncryptionKey(ESP_BLE_ENC_KEY_MASK | ESP_BLE_ID_KEY_MASK);
+    sec.setRespEncryptionKey(ESP_BLE_ENC_KEY_MASK | ESP_BLE_ID_KEY_MASK);
+  }
+  BLEDevice::setEncryptionLevel(ESP_BLE_SEC_ENCRYPT_NO_MITM);
 
   BLEScan *scan = BLEDevice::getScan();
   if (!scan) {
@@ -1923,10 +1940,6 @@ static int s3xyProbeTargetIdentity() {
     vTaskDelay(pdMS_TO_TICKS(S3XY_DISCONNECT_SETTLE_MS));
   }
 
-  // Reset the Arduino BLE security bookkeeping BEFORE opening the link. With
-  // force-authentication enabled, SMP starts at connection establishment.
-  BLESecurity::resetSecurity();
-  BLESecurity::setForceAuthentication(true);
   if (!s3xyProbeClient->connect(s3xyTarget)) {
 #if S3XY_DIAGNOSTICS_ENABLED
     String d = String("identity probe connect failed addr=") + candidateAddr;
@@ -1940,7 +1953,7 @@ static int s3xyProbeTargetIdentity() {
   const int16_t rssi = (int16_t)s3xyProbeClient->getRssi();
   // Authenticate before service discovery. If the local bond was lost,
   // secureConnection() negotiates a fresh Just-Works SC bond where the peer allows it.
-  const bool probeSecure = s3xyProbeClient->secureConnection();
+  const bool probeSecure = s3xySecureConnected(s3xyProbeClient);
   if (!probeSecure || !s3xyProbeClient->isConnected()) {
     s3xyLogPush(S3XY_LOG_SECURITY, "identity probe: secureConnection failed", nullptr, 0, rssi, -1);
     if (s3xyProbeClient->isConnected()) s3xyProbeClient->disconnect();
@@ -2069,7 +2082,7 @@ static bool s3xyWriteHandshake(uint8_t slot) {
   if (s3xyDevices[slot].used) s3xyDevices[slot].state = S3XY_MAP_HANDSHAKE;
   portEXIT_CRITICAL(&s3xyMux);
   uint8_t b6 = 0xB6;
-  bool ok = idChar->writeValue(&b6, 1, true);
+  bool ok = s3xyWriteIdByte(idChar, b6);
   s3xyLogPush(S3XY_LOG_ID_WRITE, ok ? "write B6 ok" : "write B6 failed", &b6, 1, rssi, (int8_t)slot);
   if (!ok) {
     s3xySetSlotError(slot, "B6 handshake write failed");
@@ -2128,11 +2141,6 @@ static bool s3xyConnectSlot(uint8_t slot) {
     vTaskDelay(pdMS_TO_TICKS(S3XY_DISCONNECT_SETTLE_MS));
   }
 
-  // Reset global security bookkeeping before each serialized peer link.
-  // With force authentication enabled, the stack can resume a saved bond or
-  // negotiate a new Just-Works bond immediately after connection.
-  BLESecurity::resetSecurity();
-  BLESecurity::setForceAuthentication(true);
   const uint32_t connectStartedMs = millis();
   const bool connectedNow = client->connect(s3xyTarget);
   const uint32_t connectElapsedMs = millis() - connectStartedMs;
@@ -2156,7 +2164,7 @@ static bool s3xyConnectSlot(uint8_t slot) {
   // peripherals; after a controller reboot they may reject or hide protected
   // GATT state until SMP has resumed. If our bond store is empty, this becomes
   // an automatic fresh pairing attempt rather than requiring dashboard Forget/Add.
-  const bool secureNow = client->secureConnection();
+  const bool secureNow = s3xySecureConnected(client);
   if (!secureNow || !client->isConnected()) {
     s3xyLogPush(S3XY_LOG_SECURITY, "secureConnection failed before GATT; short repair retry", nullptr, 0, rssi, (int8_t)slot);
     portENTER_CRITICAL(&s3xyMux);
@@ -2347,7 +2355,7 @@ static void s3xyBestEffortRemoteUnpair(uint8_t slot) {
     return;
   }
   uint8_t a1 = 0xA1;
-  const bool ok = idChar->writeValue(&a1, 1, true);
+  const bool ok = s3xyWriteIdByte(idChar, a1);
   s3xyLogPush(S3XY_LOG_ID_WRITE, ok ? "write A1 unpair ok" : "write A1 unpair failed", &a1, 1, rssi, (int8_t)slot);
   if (ok) vTaskDelay(pdMS_TO_TICKS(100));
 }

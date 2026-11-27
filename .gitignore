@@ -1,0 +1,12 @@
+# Local build output
+.pio/
+.pio-venv/
+build/
+build_2ch/
+build_waveshare/
+
+# Downloaded tooling and Python cache
+tools/bin/
+tools/__pycache__/
+**/__pycache__/
+*.pyc

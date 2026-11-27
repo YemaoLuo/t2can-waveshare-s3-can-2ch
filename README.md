@@ -10,6 +10,17 @@
 
 # T2CAN Universal Unlock v3.30.3
 
+**现在支持微雪最新的 ESP32-S3-CAN-2CH 双路隔离 CAN 板**（板载天线版与外置天线版 ESP32-S3-CAN-2CH-U 是同一块板）。
+
+功能、车型配置和仪表板都来自原项目 [T2CAN Universal Unlock](https://github.com/06066060606060/t2can-universal-unlock)。感谢原作者 **XBmod**，以及 Mick、LP_YL、Sungho Ahn、maertems 等贡献者。这里只增加了这块新板的引脚和编译适配，车辆功能逻辑没有改。
+
+| 固件总线 | 板子端子 | 控制器 | 引脚 |
+|---|---|---|---|
+| CAN A（车身，或 Party） | CAN_2 | XL2515，兼容 MCP2515，16 MHz | CS 17，SCLK 21，MOSI 41，MISO 42 |
+| CAN B（底盘） | CAN_1 | ESP32-S3 TWAI | TX 15，RX 16 |
+
+CAN_2 上的芯片没有接到复位引脚，启动和恢复时走 SPI 复位命令。120 Ω 终端电阻默认不焊，只在总线末端才需要。
+
 **Major Universal Release for Lilygo T2CAN**  
 **Release date:** 20 11 2026  
 **[Dashboard view](https://06066060606060.github.io/t2can-universal-unlock/)**  
@@ -116,12 +127,16 @@ https://discord.gg/euPbYG8Npc
 
 ## 🔧 Hardware Target
 
-This code is adapted for the **LilyGO / T-2Can**.
+The original release targets the **LilyGO / T-2Can**. This copy's `pin_config.h` is set for the **Waveshare ESP32-S3-CAN-2CH**.
 
-| Device | CAN Interface | CAN Bus | Function |
-|---|---|---|---| 
-| LilyGO / T-2Can | CAN A — MCP2515 | Body CAN | 
-| LilyGO / T-2Can | CAN B — TWAI | Chassis CAN | 
+| Device | CAN Interface | CAN Bus | Pins |
+|---|---|---|---|
+| LilyGO / T-2Can | CAN A — MCP2515 | Body or Party | CS 10, SCLK 12, MOSI 11, MISO 13, RST 9 |
+| LilyGO / T-2Can | CAN B — TWAI | Chassis | TX 7, RX 6 |
+| Waveshare ESP32-S3-CAN-2CH | CAN A — XL2515 on CAN_2 | Body or Party | CS 17, SCLK 21, MOSI 41, MISO 42 |
+| Waveshare ESP32-S3-CAN-2CH | CAN B — TWAI on CAN_1 | Chassis | TX 15, RX 16 |
+
+On the Waveshare screw terminals, CAN_1 is firmware CAN B and CAN_2 is firmware CAN A. 
 
 ## 🧩 Main features
 
