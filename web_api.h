@@ -454,6 +454,22 @@ static String summonStatsToJson() {
   jw.boolean("tlsscClearPending", tlsscClear);
   jw.u32("tlsscClearTxOk", (uint32_t)(tlsscClearOk));
   jw.u32("tlsscClearTxFail", (uint32_t)(tlsscClearFail));
+  TlsscReplayStatePure replay = {};
+  tlsscReplaySnapshot(replay);
+  jw.boolean("tlsscNoReboot", tlsscNoRebootEnabled);
+  jw.boolean("tlsscReplayBootEligible", tlsscReplayBootEligible);
+  jw.string("tlsscReplayState", tlsscReplayStateNamePure(replay.state));
+  jw.boolean("tlsscReplayOwned",
+             replay.state == (uint8_t)TLSSC_REPLAY_ACTIVE_PURE ||
+             replay.state == (uint8_t)TLSSC_REPLAY_YIELD_PURE);
+  jw.u32("tlsscReplayFrames", (uint32_t)(replay.frames));
+  jw.u32("tlsscReplayYields", (uint32_t)(replay.yields));
+  jw.u32("tlsscReplayTxOk", tlsscReplayTxOk);
+  jw.u32("tlsscReplayTxFail", tlsscReplayTxFail);
+  jw.string("tlsscReplayStop", tlsscReplayStopNamePure(replay.stopReason));
+  jw.u32("tlsscReplayWindowAgeMs",
+         replay.windowStartMs ? (uint32_t)(now - replay.windowStartMs) : 0u);
+  jw.u32("tlsscReplayDlc", (uint32_t)(replay.dlc));
   jw.boolean("roadContextValid", roadValid);
   jw.boolean("roadContextFresh", roadFresh);
   jw.u32("roadContextAgeMs", (uint32_t)(roadAge));
@@ -2852,6 +2868,8 @@ static String v3FeaturePolicyJson() {
   jw.boolean("banned", bannedCar);
   jw.boolean("tlsscRestore", tlsscRestoreEnabled);
   jw.boolean("tlsscRestoreSupported", activeProfileTlsscRestoreSupported());
+  jw.boolean("tlsscNoReboot", tlsscNoRebootEnabled);
+  jw.boolean("tlsscNoRebootSupported", activeProfileTlsscRestoreSupported());
   jw.boolean("bannedSupported", activeProfileBannedCarSupported());
   jw.boolean("s3xy", s3xyBluetoothMasterIsEnabled());
   jw.finish();
@@ -3254,7 +3272,41 @@ static void httpFeatureTlsscRestore() {
     server.send(500, "application/json", "{\"ok\":false,\"error\":\"Settings could not be saved\"}");
     return;
   }
+  // Restore and No-Reboot are confirmed together: enabling Restore turns
+  // No-Reboot on, disabling Restore clears it. Replay itself still waits for
+  // the next boot and for a cached stock 0x331.
+  if (!tlsscNoRebootPersist(enabled)) {
+    server.send(500, "application/json", "{\"ok\":false,\"error\":\"Settings could not be saved\"}");
+    return;
+  }
   featureCfgRuntimeRestore(next);
+  tlsscNoRebootEnabled = enabled;
+  tlsscReplayBootEligible = false;
+  tlsscReplayReset();
+  server.send(200, "application/json", v3FeaturePolicyJson());
+}
+
+static void httpFeatureTlsscNoReboot() {
+  bool enabled;
+  if (!httpBoolArg("enabled", enabled)) {
+    server.send(400, "application/json", "{\"ok\":false,\"error\":\"invalid enabled\"}");
+    return;
+  }
+  if (enabled && (!activeProfileTlsscRestoreSupported() || !tlsscRestoreEnabled)) {
+    server.send(409, "application/json", "{\"ok\":false,\"error\":\"TLSSC Restore must be enabled first\"}");
+    return;
+  }
+  if (!tlsscNoRebootPersist(enabled)) {
+    server.send(500, "application/json", "{\"ok\":false,\"error\":\"Settings could not be saved\"}");
+    return;
+  }
+  tlsscNoRebootEnabled = enabled;
+  if (!enabled) {
+    // Turning the switch off retires this boot's replay for good; turning it on
+    // does not arm anything, so replay always starts from the next boot.
+    tlsscReplayBootEligible = false;
+    tlsscReplayReset();
+  }
   server.send(200, "application/json", v3FeaturePolicyJson());
 }
 
@@ -3392,6 +3444,9 @@ static void httpResetFirmwareSettings() {
   setCanTxAdministrativeHold(true);
   invalidateCanTxStateForFullRecovery();
   tlsscRestoreEnabled = false;
+  tlsscNoRebootEnabled = false;
+  tlsscReplayBootEligible = false;
+  tlsscReplayReset();
   if (!resetFirmwareSettingsPreserveProfileAndBle()) {
     setCanTxAdministrativeHold(false);
     server.send(500, "application/json", "{\"ok\":false,\"error\":\"settings reset failed\"}");
@@ -5922,6 +5977,7 @@ static void webTask(void *arg) {
     server.on("/api/features/ap-drive-profile", HTTP_POST, httpFeatureApDriveProfile);
     server.on("/api/features/banned", HTTP_POST, httpFeatureBanned);
     server.on("/api/features/tlssc-restore", HTTP_POST, httpFeatureTlsscRestore);
+    server.on("/api/features/tlssc-no-reboot", HTTP_POST, httpFeatureTlsscNoReboot);
     server.on("/api/features/preheat", HTTP_POST, httpFeaturePreheat);
     server.on("/api/preheat/stats", HTTP_GET, httpPreheatStats);
     server.on("/api/preheat/set", HTTP_POST, httpPreheatSet);

@@ -1,5 +1,6 @@
 #include "tesla_can_fields_pure.h"
 #include "vision_speed_control_pure.h"
+#include "tlssc_replay_pure.h"
 #pragma once
 
 static bool r79DmsApplyFinal(uint8_t *data);
@@ -4100,6 +4101,188 @@ static bool injectUlcSnooze3fdMux1(const twai_message_t &src) {
     return true; // The ULC clone owns this stock frame even on enqueue failure.
 }
 
+// ── TLSSC no-reboot replay ──
+// Retransmits the last patched 0x331 payload for a bounded window after boot so
+// the head unit sees the restore before it starts transmitting its own frame.
+// The cache lives beside the feature flags in the "features" namespace: a
+// settings reset clears that namespace, which is the intended invalidation.
+static constexpr const char *TLSSC_REPLAY_NVS_NAMESPACE = "features";
+static constexpr const char *TLSSC_REPLAY_CACHE_KEY = "tl331";
+static constexpr const char *TLSSC_REPLAY_FLAG_KEY = "tl331en";
+
+static portMUX_TYPE tlsscReplayMux = portMUX_INITIALIZER_UNLOCKED;
+static TlsscReplayStatePure tlsscReplayState = {};
+static uint8_t tlsscReplayCacheRaw[TLSSC_REPLAY_CACHE_BYTES_PURE] = {};
+// A cache written during this power cycle is for the NEXT boot. Replay is only
+// ever armed from a cache loaded during startup, so a freshly learned 0x331
+// payload is never replayed in the same session that observed it.
+static volatile bool tlsscReplayBootEligible = false;
+static uint8_t tlsscReplayCachePendingRaw[TLSSC_REPLAY_CACHE_BYTES_PURE] = {};
+static bool tlsscReplayCachePending = false;
+static bool tlsscReplayCacheWriteAttempted = false;
+static volatile uint32_t tlsscReplayTxOk = 0;
+static volatile uint32_t tlsscReplayTxFail = 0;
+
+static bool tlsscReplayCacheLoad() {
+  uint8_t raw[TLSSC_REPLAY_CACHE_BYTES_PURE] = {};
+  bool found = false;
+  if (!nvsCheckedReadBlob(TLSSC_REPLAY_NVS_NAMESPACE, TLSSC_REPLAY_CACHE_KEY,
+                          raw, sizeof(raw), found) || !found)
+    return false;
+  uint8_t bus = 0, dlc = 0, data[8] = {};
+  if (!tlsscReplayCacheUnpackPure(raw, bus, data, dlc)) return false;
+  memcpy(tlsscReplayCacheRaw, raw, sizeof(raw));
+  return true;
+}
+
+// One write attempt per power cycle: the payload only changes when the stock
+// 0x331 changes, and NVS wear matters more than a second identical record.
+// The write itself is deferred: this runs inside the CAN receive drain, where
+// an NVS commit would stall the RX path.
+static void tlsscReplayCacheRemember(uint8_t bus, const uint8_t *data, uint8_t dlc) {
+  if (tlsscReplayCacheWriteAttempted || tlsscReplayCachePending) return;
+  uint8_t raw[TLSSC_REPLAY_CACHE_BYTES_PURE] = {};
+  if (!tlsscReplayCachePackPure(raw, bus, data, dlc)) return;
+  if (memcmp(raw, tlsscReplayCacheRaw, sizeof(raw)) == 0) {
+    // Already durable from an earlier boot; nothing to write this cycle.
+    tlsscReplayCacheWriteAttempted = true;
+    return;
+  }
+  memcpy(tlsscReplayCachePendingRaw, raw, sizeof(raw));
+  tlsscReplayCachePending = true;
+}
+
+// Runs from the CAN task's service section, never from the RX drain.
+static void tlsscReplayCacheFlush() {
+  if (!tlsscReplayCachePending) return;
+  tlsscReplayCachePending = false;
+  tlsscReplayCacheWriteAttempted = true;
+  if (nvsCheckedWriteBlob(TLSSC_REPLAY_NVS_NAMESPACE, TLSSC_REPLAY_CACHE_KEY,
+                          tlsscReplayCachePendingRaw,
+                          sizeof(tlsscReplayCachePendingRaw)))
+    memcpy(tlsscReplayCacheRaw, tlsscReplayCachePendingRaw,
+           sizeof(tlsscReplayCacheRaw));
+}
+
+static bool tlsscNoRebootPersist(bool enabled) {
+  Preferences p;
+  if (!p.begin(TLSSC_REPLAY_NVS_NAMESPACE, false)) return false;
+  const bool ok = p.putBool(TLSSC_REPLAY_FLAG_KEY, enabled) > 0;
+  p.end();
+  return ok;
+}
+
+static bool tlsscReplayGateOpen() {
+  if (!activeProfileTlsscRestoreSupported()) return false;
+  return tlsscReplayGatePure(tlsscNoRebootEnabled, tlsscRestoreEnabled);
+}
+
+static void tlsscReplayReset() {
+  portENTER_CRITICAL(&tlsscReplayMux);
+  tlsscReplayStateResetPure(tlsscReplayState);
+  portEXIT_CRITICAL(&tlsscReplayMux);
+}
+
+// Diagnostics snapshot for the web status endpoint.
+static void tlsscReplaySnapshot(TlsscReplayStatePure &out) {
+  portENTER_CRITICAL(&tlsscReplayMux);
+  out = tlsscReplayState;
+  portEXIT_CRITICAL(&tlsscReplayMux);
+}
+
+// A stock 0x331 means the head unit owns the frame right now, so replay yields
+// for 2 s. It resumes once the head unit goes quiet, while the 60 s window and
+// the 600-frame budget still allow it.
+static void tlsscReplayNotifyStockSeen(uint32_t now) {
+  portENTER_CRITICAL(&tlsscReplayMux);
+  tlsscReplayYieldPure(tlsscReplayState, now);
+  portEXIT_CRITICAL(&tlsscReplayMux);
+}
+
+// Called from canTaskMcp on YL / S 2017 and from canTaskTwai on standard 3/Y,
+// so only one task ever drives the state machine. Both paths keep the same
+// transport gates as the read-modify-resend restore.
+static void tlsscReplayTick(uint32_t now) {
+  // Deferred cache write first: it is receive-side learning, valid even while
+  // transmission is held.
+  tlsscReplayCacheFlush();
+
+  // Passive USB logging is receive-only. `canTxAdministrativeHold` already
+  // blocks the send, but without this the window would burn 600 failed
+  // attempts that could never have reached the bus.
+  if (canUsbTxHeld()) return;
+
+  const bool ylTopology = activeProfileUsesYlTopology();
+  const uint8_t targetBus = tlsscReplayBusForTopologyPure(ylTopology);
+
+  bool attempt = false;
+  uint8_t dlc = 0;
+  uint8_t payload[8] = {};
+
+  portENTER_CRITICAL(&tlsscReplayMux);
+
+  if (!tlsscReplayGateOpen()) {
+    tlsscReplayStopPure(tlsscReplayState, TLSSC_REPLAY_STOP_DISABLED_PURE);
+  } else {
+    if (tlsscReplayState.state == TLSSC_REPLAY_IDLE_PURE && tlsscReplayBootEligible) {
+      uint8_t cacheBus = 0, cacheDlc = 0, cacheData[8] = {};
+      if (!tlsscReplayCacheUnpackPure(tlsscReplayCacheRaw, cacheBus, cacheData,
+                                      cacheDlc)) {
+        tlsscReplayState.stopReason = TLSSC_REPLAY_STOP_NO_CACHE_PURE;
+      } else if (cacheBus != targetBus) {
+        // Cached frame belongs to the other bus (profile change): never replay it.
+        tlsscReplayState.stopReason = TLSSC_REPLAY_STOP_BUS_MISMATCH_PURE;
+      } else {
+        (void)tlsscReplayArmPure(tlsscReplayState, targetBus, cacheData, cacheDlc, now);
+      }
+    }
+    if (tlsscReplayState.state == TLSSC_REPLAY_ARMED_PURE) {
+      const uint32_t busFrameMs = ylTopology ? lastCanAFrameMs : lastCanBFrameMs;
+      if (busFrameMs != 0u) tlsscReplayBusFramePure(tlsscReplayState, now);
+    }
+    if (tlsscReplayTickPure(tlsscReplayState, now)) {
+      attempt = true;
+      dlc = tlsscReplayState.dlc;
+      memcpy(payload, tlsscReplayState.data, sizeof(payload));
+    }
+  }
+
+  portEXIT_CRITICAL(&tlsscReplayMux);
+
+  if (!attempt) return;
+
+  bool ok = false;
+  if (ylTopology) {
+    if (activeCanAIsParty() && mcpReady) {
+      struct can_frame out = {};
+      out.can_id = 0x331u;
+      out.can_dlc = dlc;
+      memcpy(out.data, payload, 8);
+      const uint32_t txEpoch = canTxEpochSnapshot();
+      MCP2515::ERROR mcpErr = MCP2515::ERROR_FAIL;
+      const bool attempted = canTxMcpSend(&out, txEpoch, mcpErr, nullptr);
+      ok = attempted && mcpErr == MCP2515::ERROR_OK;
+    }
+  } else if (activeCanBIsChassis() && twaiReady && twaiNonSummonAdmissionOpen()) {
+    twai_message_t out = {};
+    out.identifier = 0x331u;
+    out.data_length_code = dlc;
+    out.extd = false;
+    out.rtr = false;
+    out.flags = 0;
+    memcpy(out.data, payload, 8);
+    const uint32_t txEpoch = canTxEpochSnapshot();
+    ok = canTxTwaiTransmit(&out, txEpoch) == ESP_OK;
+  }
+
+  portENTER_CRITICAL(&tlsscReplayMux);
+  // Always count the attempt: a closed transport gate must not retry at loop rate.
+  tlsscReplayMarkAttemptPure(tlsscReplayState, now);
+  if (ok) tlsscReplayTxOk++;
+  else tlsscReplayTxFail++;
+  portEXIT_CRITICAL(&tlsscReplayMux);
+}
+
 // ── TLSSC Restore : 0x331, CAN A on Model YL / S/X, CAN B on Standard 3/Y ──
 // Preserve byte0 bits7..6 and force its low six bits to 0x1B.
 static void doInjectTlsscRestore(const twai_message_t &src) {
@@ -4109,6 +4292,15 @@ static void doInjectTlsscRestore(const twai_message_t &src) {
 
     const uint8_t patched0 = (uint8_t)((src.data[0] & 0xC0U) | 0x1BU);
     if (patched0 == src.data[0]) return;
+    // Remember what this power cycle transmitted so the next boot can replay it
+    // before the head unit starts sending its own 0x331.
+    uint8_t patched[8] = {};
+    memcpy(patched, src.data, src.data_length_code);
+    patched[0] = patched0;
+    tlsscReplayCacheRemember(
+        activeProfileUsesYlTopology() ? (uint8_t)TLSSC_REPLAY_BUS_CAN_A_PURE
+                                      : (uint8_t)TLSSC_REPLAY_BUS_CAN_B_PURE,
+        patched, src.data_length_code);
     if (activeProfileUsesYlTopology()) {
       if (!mcpReady) return;
       struct can_frame out = {};
@@ -5275,6 +5467,8 @@ static void featureCfgLoad() {
     const bool storedBanned = found ? bytes[2] != 0u : prefs.getBool("banned", false);
     const bool storedDoor = found ? bytes[3] != 0u : prefs.getBool("doorCancel", false);
     const bool storedRestore = found ? bytes[4] != 0u : prefs.getBool("tlRestore", false);
+    const bool storedNoReboot =
+        featuresOpened && prefs.getBool(TLSSC_REPLAY_FLAG_KEY, false);
     const bool persistedApDriveProfile = found ? bytes[5] != 0u : prefs.getBool("apDrive", false);
     const uint8_t persistedApRegen = found ? bytes[6] : prefs.getUChar("apRegen", AP_DRIVE_REGEN_REDUCED_RAW);
     const bool persistedRightScroll = found ? bytes[7] != 0u : prefs.getBool("rsEnabled", false);
@@ -5294,6 +5488,7 @@ static void featureCfgLoad() {
     fsdLabSignals[0].value = storedFsdVisual <= 3u ? ((storedFsdVisual >> 1) & 1u) : 1u;
     portEXIT_CRITICAL(&fsdLabMux);
     doorOpenCancelEnabled = storedDoor; tlsscRestoreEnabled = storedRestore;
+    tlsscNoRebootEnabled = storedNoReboot;
     portENTER_CRITICAL(&blinkAMux);
     blinkerTxMode = blinkerTxStoredModePure(
         persistedBlinkerTx, activeProfileUsesYlTopology());
@@ -5320,6 +5515,15 @@ static void featureCfgLoad() {
     if (!activeProfileTlsscRestoreSupported() && tlsscRestoreEnabled) {
       tlsscRestoreEnabled = false;
     }
+    if (!activeProfileTlsscRestoreSupported() && tlsscNoRebootEnabled) {
+      tlsscNoRebootEnabled = false;
+    }
+    // Replay needs a cache learned in an earlier power cycle plus both switches
+    // on at boot. A 0x331 payload observed during this session is stored for the
+    // next boot only, so it can never trigger a replay in the same session.
+    tlsscReplayReset();
+    tlsscReplayBootEligible = tlsscNoRebootEnabled && tlsscRestoreEnabled &&
+        activeProfileTlsscRestoreSupported() && tlsscReplayCacheLoad();
 
     if (hasDriverMonitoringControl) {
       portENTER_CRITICAL(&driverMonitoringControlMux);

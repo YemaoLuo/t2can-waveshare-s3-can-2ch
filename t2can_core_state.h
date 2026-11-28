@@ -140,6 +140,10 @@ static volatile bool dasAutoLaneChangeStateValid = false;
 static constexpr bool labMenuEnabled = true;
 static volatile bool bannedCar = false;
 static volatile bool tlsscRestoreEnabled = false;
+// Replay the cached patched 0x331 for a bounded window after boot so the head
+// unit sees the restore before it starts sending its own frame. This is a
+// separate, dependent switch: it never enables anything on its own.
+static volatile bool tlsscNoRebootEnabled = false;
 static volatile bool doorOpenCancelEnabled = false;
 static portMUX_TYPE driverMonitoringControlMux = portMUX_INITIALIZER_UNLOCKED;
 static volatile bool driverMonitoringDisableEnabled = false;

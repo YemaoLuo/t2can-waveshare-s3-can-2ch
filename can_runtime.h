@@ -449,6 +449,8 @@ static void canTaskMcp(void* arg) {
       if (partyId == (activeProfileIsModelS2017() ? 0x218u : UI_CHASSIS_CONTROL_ID) && rxf.can_dlc >= 8)
         uiAutoLaneChangeObserveAndInjectCanA(rxf);
       if (activeProfileUsesYlTopology() && partyId == 0x331u && rxf.can_dlc == 8u) {
+        // The head unit owns 0x331 right now: pause replay for 2 s.
+        tlsscReplayNotifyStockSeen(frameNow);
         twai_message_t stock = {}; // Payload container; Restore TX uses CAN A.
         stock.identifier = 0x331u;
         stock.data_length_code = 8u;
@@ -532,6 +534,8 @@ static void canTaskMcp(void* arg) {
     if (activeProfileIsModelS2017()) r79TransportTick();
     continuousApService(ContApRoute::BodyA);
     tsl9InputServiceCanA();
+    // Model YL / S 2017 carry 0x331 on Party CAN A.
+    if (activeProfileUsesYlTopology()) tlsscReplayTick((uint32_t)millis());
 
     // ── STATUS CHECK / RECOVERY (1 Hz) ──
     canTaskDiagnosticsEnterStagePure(canTaskMcpDiagnostics,
@@ -710,7 +714,11 @@ static void canTaskTwai(void* arg) {
           }
           break;
         case 0x331:
-          if (activeCanBIsChassis()) doInjectTlsscRestore(f);
+          if (activeCanBIsChassis()) {
+            // The head unit owns 0x331 right now: pause replay for 2 s.
+            tlsscReplayNotifyStockSeen(frameNow);
+            doInjectTlsscRestore(f);
+          }
           break;
         // Model YL/public-DBC reference: UI_driverAssistMapData road context.
         case 0x238:
@@ -764,6 +772,8 @@ static void canTaskTwai(void* arg) {
     canTaskDiagnosticsEnterStagePure(canTaskTwaiDiagnostics,
                                      CAN_TASK_STAGE_SERVICE,
                                      (uint32_t)millis());
+    // Standard 3/Y carry 0x331 on Chassis CAN B.
+    if (!activeProfileUsesYlTopology()) tlsscReplayTick((uint32_t)millis());
     refreshSummonState();
     driverWindowLabServiceTick();
     preheatRuntimeTick();
