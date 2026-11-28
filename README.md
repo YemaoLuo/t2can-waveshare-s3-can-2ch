@@ -10,7 +10,7 @@
 
 这块固件跑在 **微雪 ESP32-S3-CAN-2CH** 上（板载天线版和外置天线版 ESP32-S3-CAN-2CH-U 是同一块板）。仪表板默认是中文。
 
-这是微雪板的免费固件，仪表板为中文，并带 TLSSC 免重启。功能基础来自原项目 [T2CAN Universal Unlock](https://github.com/06066060606060/t2can-universal-unlock)。感谢原作者 **XBmod**，以及 Mick、LP_YL、Sungho Ahn、maertems 等贡献者。
+这是微雪板的免费固件，仪表板为中文，并带 TLSSC 免重启。功能基础来自原项目 [T2CAN Universal Unlock](https://github.com/06066060606060/t2can-universal-unlock)。感谢原作者 **XBmod**，以及 Mick、LP_YL、maertems 等贡献者。
 
 **版本日期：** 2026-11-28  
 **[固件页面](https://zhangjunhou.github.io/t2can-waveshare-s3-can-2ch/)**  
