@@ -144,6 +144,10 @@ static volatile bool tlsscRestoreEnabled = false;
 // unit sees the restore before it starts sending its own frame. This is a
 // separate, dependent switch: it never enables anything on its own.
 static volatile bool tlsscNoRebootEnabled = false;
+// Mirror the vehicle position (0x309) into the phone position frame (0x3DB) so
+// the summon radius check always sees distance 0. This is a separate,
+// dependent switch: it never acts on its own while TLSSC Restore is off.
+static volatile bool summonRadiusEnabled = false;
 static volatile bool doorOpenCancelEnabled = false;
 static portMUX_TYPE driverMonitoringControlMux = portMUX_INITIALIZER_UNLOCKED;
 static volatile bool driverMonitoringDisableEnabled = false;

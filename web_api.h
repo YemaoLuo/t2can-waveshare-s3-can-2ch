@@ -456,6 +456,17 @@ static String summonStatsToJson() {
   jw.u32("tlsscClearTxFail", (uint32_t)(tlsscClearFail));
   TlsscReplayStatePure replay = {};
   tlsscReplaySnapshot(replay);
+  SummonRadiusCarPure radiusCar = {};
+  uint32_t radiusTxOk, radiusTxFail;
+  portENTER_CRITICAL(&summonRadiusMux);
+  radiusCar = summonRadiusCar;
+  radiusTxOk = summonRadiusTxOk;
+  radiusTxFail = summonRadiusTxFail;
+  portEXIT_CRITICAL(&summonRadiusMux);
+  jw.boolean("summonRadiusGateOpen", summonRadiusGateOpen());
+  jw.boolean("summonRadiusCarFresh", summonRadiusCarFreshPure(radiusCar, now));
+  jw.u32("summonRadiusTxOk", radiusTxOk);
+  jw.u32("summonRadiusTxFail", radiusTxFail);
   jw.boolean("tlsscNoReboot", tlsscNoRebootEnabled);
   jw.boolean("tlsscReplayBootEligible", tlsscReplayBootEligible);
   jw.string("tlsscReplayState", tlsscReplayStateNamePure(replay.state));
@@ -2858,7 +2869,7 @@ static String vehicleProfileStatusJson() {
 static String v3FeaturePolicyJson() {
   const bool doorCancelReported = (activeProfileBodyControlsSupported() || activeProfileUsesYlTopology()) && doorOpenCancelEnabled;
   String j;
-  j.reserve(390);
+  j.reserve(470);
   JsonWriterArduino jw(j);
   jw.boolean("ok", true);
   jw.boolean("lab", labMenuEnabled);
@@ -2870,6 +2881,11 @@ static String v3FeaturePolicyJson() {
   jw.boolean("tlsscRestoreSupported", activeProfileTlsscRestoreSupported());
   jw.boolean("tlsscNoReboot", tlsscNoRebootEnabled);
   jw.boolean("tlsscNoRebootSupported", activeProfileTlsscRestoreSupported());
+  // Summon radius zero depends on TLSSC Restore: it is reported as supported
+  // only while Restore itself is available and on.
+  jw.boolean("summonRadius", summonRadiusEnabled);
+  jw.boolean("summonRadiusSupported",
+             activeProfileTlsscRestoreSupported() && tlsscRestoreEnabled);
   jw.boolean("bannedSupported", activeProfileBannedCarSupported());
   jw.boolean("s3xy", s3xyBluetoothMasterIsEnabled());
   jw.finish();
@@ -3283,6 +3299,28 @@ static void httpFeatureTlsscRestore() {
   tlsscNoRebootEnabled = enabled;
   tlsscReplayBootEligible = false;
   tlsscReplayReset();
+  if (!enabled) {
+    // Summon radius zero cannot act without Restore, so turning Restore off
+    // retires it instead of leaving an inert switch behind.
+    summonRadiusControlApply(false);
+  }
+  server.send(200, "application/json", v3FeaturePolicyJson());
+}
+
+static void httpFeatureSummonRadius() {
+  bool enabled;
+  if (!httpBoolArg("enabled", enabled)) {
+    server.send(400, "application/json", "{\"ok\":false,\"error\":\"invalid enabled\"}");
+    return;
+  }
+  if (enabled && (!activeProfileTlsscRestoreSupported() || !tlsscRestoreEnabled)) {
+    server.send(409, "application/json", "{\"ok\":false,\"error\":\"TLSSC Restore must be enabled first\"}");
+    return;
+  }
+  if (!summonRadiusControlApply(enabled)) {
+    server.send(500, "application/json", "{\"ok\":false,\"error\":\"Settings could not be saved\"}");
+    return;
+  }
   server.send(200, "application/json", v3FeaturePolicyJson());
 }
 
@@ -5978,6 +6016,7 @@ static void webTask(void *arg) {
     server.on("/api/features/banned", HTTP_POST, httpFeatureBanned);
     server.on("/api/features/tlssc-restore", HTTP_POST, httpFeatureTlsscRestore);
     server.on("/api/features/tlssc-no-reboot", HTTP_POST, httpFeatureTlsscNoReboot);
+    server.on("/api/features/summon-radius", HTTP_POST, httpFeatureSummonRadius);
     server.on("/api/features/preheat", HTTP_POST, httpFeaturePreheat);
     server.on("/api/preheat/stats", HTTP_GET, httpPreheatStats);
     server.on("/api/preheat/set", HTTP_POST, httpPreheatSet);

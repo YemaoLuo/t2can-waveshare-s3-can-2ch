@@ -41,6 +41,7 @@
 #include "dashboard_icon.h"
 #include "vehicle_profile.h"
 #include "summon_state_pure.h"
+#include "summon_radius_pure.h"
 #include "auto_blinker_pure.h"
 #include "preheat_pure.h"
 #include "runtime_gate_pure.h"

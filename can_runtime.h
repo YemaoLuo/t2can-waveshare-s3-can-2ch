@@ -446,6 +446,11 @@ static void canTaskMcp(void* arg) {
       bootCaptureObservePartyFrame(partyId, rxf.can_dlc, rxf.data);
       researchCaptureObserveParty(partyId, rxf.can_dlc, rxf.data);
       driverMonitorCaptureObserve(DRIVER_MONITOR_BUS_A, partyId, rxf.can_dlc, rxf.data);
+      if (partyId == SUMMON_RADIUS_CAR_ID_PURE) {
+        summonRadiusObserveCar(rxf.data, rxf.can_dlc, frameNow);
+      } else if (partyId == SUMMON_RADIUS_PHONE_ID_PURE) {
+        summonRadiusMirrorCanA(rxf, frameNow);
+      }
       if (partyId == (activeProfileIsModelS2017() ? 0x218u : UI_CHASSIS_CONTROL_ID) && rxf.can_dlc >= 8)
         uiAutoLaneChangeObserveAndInjectCanA(rxf);
       if (activeProfileUsesYlTopology() && partyId == 0x331u && rxf.can_dlc == 8u) {
@@ -719,6 +724,12 @@ static void canTaskTwai(void* arg) {
             tlsscReplayNotifyStockSeen(frameNow);
             doInjectTlsscRestore(f);
           }
+          break;
+        case SUMMON_RADIUS_CAR_ID_PURE:
+          summonRadiusObserveCar(f.data, f.data_length_code, frameNow);
+          break;
+        case SUMMON_RADIUS_PHONE_ID_PURE:
+          summonRadiusMirrorCanB(f, frameNow);
           break;
         // Model YL/public-DBC reference: UI_driverAssistMapData road context.
         case 0x238:

@@ -4283,6 +4283,74 @@ static void tlsscReplayTick(uint32_t now) {
   portEXIT_CRITICAL(&tlsscReplayMux);
 }
 
+// ── Summon radius zero : 0x309 vehicle position -> 0x3DB phone position ──
+// Read-modify-resend on whichever bus carries the frames. Every other bit of
+// 0x3DB is resent as received, and 0x3DC (summon target) is never touched.
+static portMUX_TYPE summonRadiusMux = portMUX_INITIALIZER_UNLOCKED;
+static SummonRadiusCarPure summonRadiusCar = {};
+static volatile uint32_t summonRadiusTxOk = 0;
+static volatile uint32_t summonRadiusTxFail = 0;
+static constexpr const char *SUMMON_RADIUS_NVS_KEY = "sumRadius";
+
+static bool summonRadiusGateOpen() {
+  return summonRadiusEnabled && tlsscRestoreEnabled;
+}
+
+static void summonRadiusObserveCar(const uint8_t *data, uint8_t dlc, uint32_t now) {
+  portENTER_CRITICAL(&summonRadiusMux);
+  (void)summonRadiusObserveCarPure(summonRadiusCar, data, dlc, now);
+  portEXIT_CRITICAL(&summonRadiusMux);
+}
+
+static void summonRadiusRecordTx(bool ok) {
+  portENTER_CRITICAL(&summonRadiusMux);
+  if (ok) summonRadiusTxOk++;
+  else summonRadiusTxFail++;
+  portEXIT_CRITICAL(&summonRadiusMux);
+}
+
+// Copies the stock phone payload and replaces only the coordinate fields.
+// Returns false when the gate is closed, 0x309 went stale, or the frame already
+// carries the vehicle position.
+static bool summonRadiusPatch(const uint8_t *phone, uint8_t dlc, uint8_t out[8],
+                              uint32_t now) {
+  bool patched = false;
+  portENTER_CRITICAL(&summonRadiusMux);
+  if (summonRadiusGateOpen() && summonRadiusCarFreshPure(summonRadiusCar, now)) {
+    memcpy(out, phone, SUMMON_RADIUS_DLC_PURE);
+    patched = summonRadiusPatchPhonePure(summonRadiusCar, out, dlc);
+  }
+  portEXIT_CRITICAL(&summonRadiusMux);
+  return patched;
+}
+
+static void summonRadiusMirrorCanA(const struct can_frame &src, uint32_t now) {
+  uint8_t patched[SUMMON_RADIUS_DLC_PURE] = {};
+  if (!summonRadiusPatch(src.data, src.can_dlc, patched, now)) return;
+  if (!mcpReady) return;
+  struct can_frame out = src;
+  memcpy(out.data, patched, SUMMON_RADIUS_DLC_PURE);
+  const uint32_t txEpoch = canTxEpochSnapshot();
+  MCP2515::ERROR mcpErr = MCP2515::ERROR_FAIL;
+  const bool attempted = canTxMcpSend(&out, txEpoch, mcpErr, nullptr);
+  const bool ok = attempted && mcpErr == MCP2515::ERROR_OK;
+  if (attempted) {
+    if (ok) { mcpTxOk++; mcpTxFailConsecutive = 0; }
+    else { mcpTxFail++; if (mcpTxFailConsecutive < 255u) mcpTxFailConsecutive++; }
+  }
+  summonRadiusRecordTx(ok);
+}
+
+static void summonRadiusMirrorCanB(const twai_message_t &src, uint32_t now) {
+  uint8_t patched[SUMMON_RADIUS_DLC_PURE] = {};
+  if (!summonRadiusPatch(src.data, src.data_length_code, patched, now)) return;
+  twai_message_t out = src;
+  out.flags = 0;
+  memcpy(out.data, patched, SUMMON_RADIUS_DLC_PURE);
+  const uint32_t txEpoch = canTxEpochSnapshot();
+  summonRadiusRecordTx(canTxTwaiTransmit(&out, txEpoch) == ESP_OK);
+}
+
 // ── TLSSC Restore : 0x331, CAN A on Model YL / S/X, CAN B on Standard 3/Y ──
 // Preserve byte0 bits7..6 and force its low six bits to 0x1B.
 static void doInjectTlsscRestore(const twai_message_t &src) {
@@ -5446,6 +5514,19 @@ static bool isaSuppressionControlApply(bool enabled) {
     return saved;
 }
 
+static bool summonRadiusControlApply(bool enabled) {
+    if (!canTxBarrierMutex ||
+        xSemaphoreTake(canTxBarrierMutex, portMAX_DELAY) != pdTRUE) return false;
+    const bool saved = featureBoolPersist(SUMMON_RADIUS_NVS_KEY, enabled);
+    if (saved) {
+        portENTER_CRITICAL(&summonRadiusMux);
+        summonRadiusEnabled = enabled;
+        portEXIT_CRITICAL(&summonRadiusMux);
+    }
+    xSemaphoreGive(canTxBarrierMutex);
+    return saved;
+}
+
 static void featureCfgLoad() {
     CheckedPreferences prefs;
     const bool featuresOpened = prefs.begin("features", true);
@@ -5469,6 +5550,8 @@ static void featureCfgLoad() {
     const bool storedRestore = found ? bytes[4] != 0u : prefs.getBool("tlRestore", false);
     const bool storedNoReboot =
         featuresOpened && prefs.getBool(TLSSC_REPLAY_FLAG_KEY, false);
+    const bool storedSummonRadius =
+        featuresOpened && prefs.getBool(SUMMON_RADIUS_NVS_KEY, false);
     const bool persistedApDriveProfile = found ? bytes[5] != 0u : prefs.getBool("apDrive", false);
     const uint8_t persistedApRegen = found ? bytes[6] : prefs.getUChar("apRegen", AP_DRIVE_REGEN_REDUCED_RAW);
     const bool persistedRightScroll = found ? bytes[7] != 0u : prefs.getBool("rsEnabled", false);
@@ -5489,6 +5572,9 @@ static void featureCfgLoad() {
     portEXIT_CRITICAL(&fsdLabMux);
     doorOpenCancelEnabled = storedDoor; tlsscRestoreEnabled = storedRestore;
     tlsscNoRebootEnabled = storedNoReboot;
+    portENTER_CRITICAL(&summonRadiusMux);
+    summonRadiusEnabled = storedSummonRadius;
+    portEXIT_CRITICAL(&summonRadiusMux);
     portENTER_CRITICAL(&blinkAMux);
     blinkerTxMode = blinkerTxStoredModePure(
         persistedBlinkerTx, activeProfileUsesYlTopology());
@@ -5517,6 +5603,13 @@ static void featureCfgLoad() {
     }
     if (!activeProfileTlsscRestoreSupported() && tlsscNoRebootEnabled) {
       tlsscNoRebootEnabled = false;
+    }
+    // Summon radius zero is a dependent switch: without TLSSC Restore it can
+    // never act, so a stored enable is dropped instead of staying inert.
+    if (!tlsscRestoreEnabled && summonRadiusEnabled) {
+      portENTER_CRITICAL(&summonRadiusMux);
+      summonRadiusEnabled = false;
+      portEXIT_CRITICAL(&summonRadiusMux);
     }
     // Replay needs a cache learned in an earlier power cycle plus both switches
     // on at boot. A 0x331 payload observed during this session is stored for the
