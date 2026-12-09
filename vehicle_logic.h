@@ -2189,6 +2189,9 @@ static BlinkerTxConsumeResultPure observe249AndTakeBlinkerRequest(
   const uint8_t turn = modelS && rawTurn == 1u ? STALK_DOWN_1 : rawTurn;
   const uint8_t ck = modelS ? data[7] : data[0];
 
+  // Torque NAG pauses while the stalk reports a turn signal.
+  nagTurnSignalObserveStalk(turn, (uint32_t)millis());
+
   // The validated Model YL checksum requires all four stock bytes.
   // A short/non-YL frame is still counted/observed, but cannot pass self-test.
   const bool checksumComparable = dlc >= 4;
