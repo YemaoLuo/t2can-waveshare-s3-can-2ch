@@ -546,6 +546,51 @@ static bool canTxMcpSend(const struct can_frame *msg, uint32_t expectedEpoch,
                             errOut, reasonOut);
 }
 
+// Boot-time replay path: only the target bus has to be fresh in the current
+// recovery epoch, so a still-silent second bus cannot hold the replay back.
+// Epoch validation, the administrative hold and the barrier mutex are
+// unchanged, and no existing caller is affected.
+static bool canTxMcpSendWithMask(const struct can_frame *msg,
+                                 uint32_t expectedEpoch,
+                                 uint8_t requiredFreshMask,
+                                 MCP2515::ERROR &errOut,
+                                 McpTxResultReason *reasonOut) {
+  if (reasonOut) *reasonOut = MCP_TX_INVALID_MSG;
+  errOut = MCP2515::ERROR_FAIL;
+  if (!msg) return false;
+  if (canTxAdministrativeHold) {
+    if (reasonOut) *reasonOut = MCP_TX_EPOCH_MISMATCH;
+    canATraceRecordTx(msg, MCP_TX_EPOCH_MISMATCH, MCP2515::ERROR_FAIL,
+                      CAN_TX_TRACE_SOURCE_DEFAULT);
+    return false;
+  }
+  if (!canTxBarrierMutex || xSemaphoreTake(canTxBarrierMutex, 0) != pdTRUE) {
+    if (reasonOut) *reasonOut = MCP_TX_MUTEX_BUSY;
+    canATraceRecordTx(msg, MCP_TX_MUTEX_BUSY, MCP2515::ERROR_FAIL,
+                      CAN_TX_TRACE_SOURCE_DEFAULT);
+    return false;
+  }
+
+  McpTxResultReason reason = MCP_TX_FRESH_MASK;
+  if (canTxBarrierState.epoch != expectedEpoch) reason = MCP_TX_EPOCH_MISMATCH;
+  else if (!mcpReady) reason = MCP_TX_MCP_NOT_READY;
+
+  bool allowed = false;
+  MCP2515::ERROR traceResult = MCP2515::ERROR_FAIL;
+  if (!canTxAdministrativeHold && mcpReady &&
+      canTxBarrierAllowsMaskedPure(canTxBarrierState, expectedEpoch,
+                                   requiredFreshMask)) {
+    allowed = true;
+    errOut = Can_A.sendMessage(msg);
+    traceResult = errOut;
+    reason = errOut == MCP2515::ERROR_OK ? MCP_TX_OK : MCP_TX_SEND_ERROR;
+  }
+  if (reasonOut) *reasonOut = reason;
+  xSemaphoreGive(canTxBarrierMutex);
+  canATraceRecordTx(msg, reason, traceResult, CAN_TX_TRACE_SOURCE_DEFAULT);
+  return allowed;
+}
+
 static bool canTxMcpSendTaggedGuarded(
     const struct can_frame *msg, uint32_t expectedEpoch, uint8_t traceSource,
     const volatile uint32_t *generation, uint32_t expectedGeneration,

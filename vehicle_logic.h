@@ -4125,6 +4125,11 @@ static bool tlsscReplayCachePending = false;
 static bool tlsscReplayCacheWriteAttempted = false;
 static volatile uint32_t tlsscReplayTxOk = 0;
 static volatile uint32_t tlsscReplayTxFail = 0;
+// Gate-blocked ticks: the transport was not admitted, so no frame reached the
+// bus and no frame budget was spent.
+static volatile uint32_t tlsscReplayBlocked = 0;
+// Boot-relative milliseconds of the first replay frame that reached the bus.
+static volatile uint32_t tlsscReplayFirstTxBootMs = 0;
 
 static bool tlsscReplayCacheLoad() {
   uint8_t raw[TLSSC_REPLAY_CACHE_BYTES_PURE] = {};
@@ -4202,6 +4207,14 @@ static void tlsscReplayNotifyStockSeen(uint32_t now) {
   portEXIT_CRITICAL(&tlsscReplayMux);
 }
 
+// The first frame on the target bus opens the replay window. Called from the RX
+// path so the window opens on that frame instead of on the next service tick.
+static void tlsscReplayNotifyBusFrame(uint32_t now) {
+  portENTER_CRITICAL(&tlsscReplayMux);
+  tlsscReplayBusFramePure(tlsscReplayState, now);
+  portEXIT_CRITICAL(&tlsscReplayMux);
+}
+
 // Called from canTaskMcp on YL / S 2017 and from canTaskTwai on standard 3/Y,
 // so only one task ever drives the state machine. Both paths keep the same
 // transport gates as the read-modify-resend restore.
@@ -4254,7 +4267,11 @@ static void tlsscReplayTick(uint32_t now) {
 
   if (!attempt) return;
 
+  // Only the target bus has to be fresh in the current recovery epoch: at
+  // power-up the other bus can still be silent, and the replay must not wait
+  // for it. Epoch validation and the administrative hold are unchanged.
   bool ok = false;
+  bool blocked = false;
   if (ylTopology) {
     if (activeCanAIsParty() && mcpReady) {
       struct can_frame out = {};
@@ -4263,8 +4280,12 @@ static void tlsscReplayTick(uint32_t now) {
       memcpy(out.data, payload, 8);
       const uint32_t txEpoch = canTxEpochSnapshot();
       MCP2515::ERROR mcpErr = MCP2515::ERROR_FAIL;
-      const bool attempted = canTxMcpSend(&out, txEpoch, mcpErr, nullptr);
-      ok = attempted && mcpErr == MCP2515::ERROR_OK;
+      const bool enqueued = canTxMcpSendWithMask(&out, txEpoch, CAN_TX_FRESH_PARTY,
+                                                 mcpErr, nullptr);
+      ok = enqueued && mcpErr == MCP2515::ERROR_OK;
+      blocked = !enqueued;
+    } else {
+      blocked = true;
     }
   } else if (activeCanBIsChassis() && twaiReady && twaiNonSummonAdmissionOpen()) {
     twai_message_t out = {};
@@ -4275,14 +4296,30 @@ static void tlsscReplayTick(uint32_t now) {
     out.flags = 0;
     memcpy(out.data, payload, 8);
     const uint32_t txEpoch = canTxEpochSnapshot();
-    ok = canTxTwaiTransmit(&out, txEpoch) == ESP_OK;
+    const esp_err_t err = canTxTwaiTransmitWithMask(&out, txEpoch, CAN_TX_FRESH_VH);
+    ok = err == ESP_OK;
+    blocked = err != ESP_OK;
+  } else {
+    blocked = true;
   }
 
   portENTER_CRITICAL(&tlsscReplayMux);
-  // Always count the attempt: a closed transport gate must not retry at loop rate.
-  tlsscReplayMarkAttemptPure(tlsscReplayState, now);
-  if (ok) tlsscReplayTxOk++;
-  else tlsscReplayTxFail++;
+  if (blocked) {
+    // A closed gate is not a bus attempt: hold the 10 Hz cadence without
+    // spending the frame budget, so the whole budget is still available once
+    // the transport opens.
+    tlsscReplayMarkBlockedPure(tlsscReplayState, now);
+    tlsscReplayBlocked++;
+  } else {
+    tlsscReplayMarkAttemptPure(tlsscReplayState, now);
+    if (ok) {
+      tlsscReplayTxOk++;
+      if (tlsscReplayFirstTxBootMs == 0)
+        tlsscReplayFirstTxBootMs = (uint32_t)(now - bootTime);
+    } else {
+      tlsscReplayTxFail++;
+    }
+  }
   portEXIT_CRITICAL(&tlsscReplayMux);
 }
 

@@ -479,6 +479,8 @@ static String summonStatsToJson() {
   jw.u32("tlsscReplayYields", (uint32_t)(replay.yields));
   jw.u32("tlsscReplayTxOk", tlsscReplayTxOk);
   jw.u32("tlsscReplayTxFail", tlsscReplayTxFail);
+  jw.u32("tlsscReplayBlocked", tlsscReplayBlocked);
+  jw.u32("tlsscReplayFirstTxBootMs", tlsscReplayFirstTxBootMs);
   jw.string("tlsscReplayStop", tlsscReplayStopNamePure(replay.stopReason));
   jw.u32("tlsscReplayWindowAgeMs",
          replay.windowStartMs ? (uint32_t)(now - replay.windowStartMs) : 0u);

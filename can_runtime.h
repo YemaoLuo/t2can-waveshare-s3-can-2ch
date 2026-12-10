@@ -433,6 +433,9 @@ static void canTaskMcp(void* arg) {
       lastCanAFrameMs = frameNow;
       mcpRxCount++;
       canRxObserve(CAN_RX_BUS_PARTY, frameNow);
+      // Open the boot replay window on the first frame of the target bus
+      // instead of waiting for the next service tick.
+      if (activeProfileUsesYlTopology()) tlsscReplayNotifyBusFrame(frameNow);
       if ((rxf.can_id & 0xC0000000UL) == 0) preheatRuntimeIngestCanA(rxf);
       if (canUsbPassive()) continue;
       // All downstream Model YL decoders and TX decisions expect standard
@@ -536,12 +539,12 @@ static void canTaskMcp(void* arg) {
     canTaskDiagnosticsEnterStagePure(canTaskMcpDiagnostics,
                                      CAN_TASK_STAGE_SERVICE,
                                      (uint32_t)millis());
+    // Model YL / S 2017 carry 0x331 on Party CAN A. Boot-time replay runs first
+    // so the frame is not queued behind R79 / Continuous AP / TSL9 servicing.
+    if (activeProfileUsesYlTopology()) tlsscReplayTick((uint32_t)millis());
     if (activeProfileIsModelS2017()) r79TransportTick();
     continuousApService(ContApRoute::BodyA);
     tsl9InputServiceCanA();
-    // Model YL / S 2017 carry 0x331 on Party CAN A.
-    if (activeProfileUsesYlTopology()) tlsscReplayTick((uint32_t)millis());
-
     // ── STATUS CHECK / RECOVERY (1 Hz) ──
     canTaskDiagnosticsEnterStagePure(canTaskMcpDiagnostics,
                                      CAN_TASK_STAGE_STATUS,
@@ -665,6 +668,9 @@ static void canTaskTwai(void* arg) {
       }
       lastCanBFrameMs = frameNow;
       canRxObserve(CAN_RX_BUS_VH, frameNow);
+      // Open the boot replay window on the first frame of the target bus
+      // instead of waiting for the next service tick.
+      if (!activeProfileUsesYlTopology()) tlsscReplayNotifyBusFrame(frameNow);
       if (!f.extd && !f.rtr) preheatRuntimeIngestCanB(f);
       // Only standard 11-bit DATA frames may reach Tesla decoders or TX paths.
       if (!canUsbPassive() && !f.extd && !f.rtr) {

@@ -358,6 +358,31 @@ static void testNames() {
   assert(strcmp(tlsscReplayStopNamePure(200u), "UNKNOWN") == 0);
 }
 
+static void testBlockedKeepsBudgetAndCadence() {
+  TlsscReplayStatePure s = armedState(0u, TLSSC_REPLAY_BUS_CAN_B_PURE);
+  tlsscReplayBusFramePure(s, 0u);
+
+  // A closed transport gate must not spend the frame budget...
+  assert(tlsscReplayTickPure(s, 0u));
+  tlsscReplayMarkBlockedPure(s, 0u);
+  assert(s.frames == 0u);
+  // ...but it still holds the 10 Hz cadence instead of retrying at loop rate.
+  assert(!tlsscReplayTickPure(s, TLSSC_REPLAY_INTERVAL_MS_PURE - 1u));
+  assert(tlsscReplayTickPure(s, TLSSC_REPLAY_INTERVAL_MS_PURE));
+  tlsscReplayMarkBlockedPure(s, TLSSC_REPLAY_INTERVAL_MS_PURE);
+  assert(s.frames == 0u);
+
+  // The budget is intact once the gate opens.
+  assert(tlsscReplayTickPure(s, 2u * TLSSC_REPLAY_INTERVAL_MS_PURE));
+  tlsscReplayMarkAttemptPure(s, 2u * TLSSC_REPLAY_INTERVAL_MS_PURE);
+  assert(s.frames == 1u);
+
+  // An exhausted budget still terminates the replay.
+  s.frames = TLSSC_REPLAY_MAX_FRAMES_PURE;
+  assert(!tlsscReplayTickPure(s, 3u * TLSSC_REPLAY_INTERVAL_MS_PURE));
+  assert(s.stopReason == TLSSC_REPLAY_STOP_FRAME_BUDGET_PURE);
+}
+
 int main() {
   testBusMapping();
   testNames();
@@ -378,5 +403,6 @@ int main() {
   testWraparound();
   testResetClears();
   testFrameCounterSaturates();
+  testBlockedKeepsBudgetAndCadence();
   return 0;
 }

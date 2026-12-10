@@ -229,6 +229,15 @@ static inline void tlsscReplayMarkAttemptPure(TlsscReplayStatePure &s,
   if (s.frames < 0xFFFFu) s.frames++;
 }
 
+// A gate-blocked tick is not a bus attempt, so it must not spend the frame
+// budget: a transport that is closed during early power-up still has the full
+// budget once it opens. lastTxMs still advances, otherwise a closed gate would
+// retry at loop rate instead of 10 Hz.
+static inline void tlsscReplayMarkBlockedPure(TlsscReplayStatePure &s,
+                                              uint32_t now) {
+  s.lastTxMs = now;
+}
+
 static inline bool tlsscReplayWindowOpenPure(const TlsscReplayStatePure &s) {
   return s.state == (uint8_t)TLSSC_REPLAY_ACTIVE_PURE;
 }
