@@ -45,7 +45,6 @@
 #include "auto_blinker_pure.h"
 #include "preheat_pure.h"
 #include "runtime_gate_pure.h"
-#include "nag_turn_signal_pure.h"
 #include "can_task_diagnostics_pure.h"
 #include "can_research_capture_pure.h"
 #include "das_status_pure.h"

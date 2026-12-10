@@ -141,8 +141,6 @@ static ModeHBaseStepResultPure nagHumanRuntimeStep(uint32_t nowMs, uint16_t sour
 static void nagHumanRuntimeApTransition(bool apActive, bool wasApActive);
 static void nagUpdateApState(const uint8_t* data, uint8_t dlc);
 static void nagUpdateSteering(const uint8_t* data, uint8_t dlc);
-static void nagTurnSignalObserveIndicator(const uint8_t *data, uint8_t dlc, uint32_t now);
-static void nagTurnSignalObserveStalk(uint8_t stalkTurn, uint32_t now);
 static void nagProcessMcpFrame(const struct can_frame& rxf);
 static inline uint8_t readMuxID(const uint8_t *data);
 

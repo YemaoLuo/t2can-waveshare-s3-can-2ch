@@ -41,9 +41,7 @@ enum NagSkipReasonPure : uint8_t {
   NAG_SKIP_AP_INACTIVE = 7,
   NAG_SKIP_DECISION = 8,
   NAG_SKIP_STOPPED = 9,
-  NAG_SKIP_SPEED_STALE = 10,
-  // Turn signal active: injecting torque during an AP lane change disengages AP.
-  NAG_SKIP_TURN_SIGNAL = 11
+  NAG_SKIP_SPEED_STALE = 10
 };
 
 static inline NagSkipReasonPure nagEligibilityReasonPure(
