@@ -990,6 +990,7 @@ static volatile uint32_t nagSkipApInactive = 0;
 static volatile uint32_t nagSkipDecision = 0;
 static volatile uint32_t nagSkipStopped = 0;
 static volatile uint32_t nagSkipSpeedStale = 0;
+static volatile uint32_t nagSkipTurnSignal = 0;
 static volatile uint32_t nagStopCarrierTxOk = 0;
 static volatile uint32_t nagBlockMutex = 0;
 static volatile uint32_t nagBlockMcpNotReady = 0;
@@ -1055,6 +1056,7 @@ static inline const char* nagSkipReasonName(uint8_t reason) {
     case NAG_SKIP_DECISION: return "MODE_DECISION";
     case NAG_SKIP_STOPPED: return "STOPPED_0_KPH";
     case NAG_SKIP_SPEED_STALE: return "SPEED_STALE";
+    case NAG_SKIP_TURN_SIGNAL: return "TURN_SIGNAL";
     default: return "NONE";
   }
 }
@@ -1085,13 +1087,15 @@ static void nagDiagRecordSkip(NagSkipReasonPure reason, uint32_t now) {
     case NAG_SKIP_DECISION: nagSkipDecision++; break;
     case NAG_SKIP_STOPPED: nagSkipStopped++; break;
     case NAG_SKIP_SPEED_STALE: nagSkipSpeedStale++; break;
+    case NAG_SKIP_TURN_SIGNAL: nagSkipTurnSignal++; break;
     default: break;
   }
   // Routine self-echo and startup/disabled skips would otherwise mask the last
   // driving-relevant interruption. Preserve them in counters, not Last Skip.
   if (reason == NAG_SKIP_HANDS_ON || reason == NAG_SKIP_AP_INVALID ||
       reason == NAG_SKIP_AP_INACTIVE || reason == NAG_SKIP_DECISION ||
-      reason == NAG_SKIP_STOPPED || reason == NAG_SKIP_SPEED_STALE) {
+      reason == NAG_SKIP_STOPPED || reason == NAG_SKIP_SPEED_STALE ||
+      reason == NAG_SKIP_TURN_SIGNAL) {
     nagLastSkipReason = (uint8_t)reason;
     nagLastSkipMs = now;
   }
@@ -1819,6 +1823,29 @@ static bool nagProcessTsl9Twai399(const twai_message_t &src) {
   return ok;
 }
 
+// ── Nag turn-signal wait ──
+// Torque injection while the driver holds the turn stalk disengages AP during
+// the lane change, so the injection waits until the stalk reports idle again.
+static portMUX_TYPE nagTurnSignalMux = portMUX_INITIALIZER_UNLOCKED;
+static NagTurnSignalStatePure nagTurnSignalState = {};
+
+static void nagTurnSignalObserveStalk(uint8_t stalkTurn, uint32_t now) {
+  portENTER_CRITICAL(&nagTurnSignalMux);
+  nagTurnSignalObservePure(nagTurnSignalState, stalkTurn, now);
+  portEXIT_CRITICAL(&nagTurnSignalMux);
+}
+
+static bool nagTurnSignalBlocksTorque(uint32_t now) {
+  portENTER_CRITICAL(&nagTurnSignalMux);
+  const bool blocks = nagTurnSignalBlocksPure(nagTurnSignalState, now);
+  portEXIT_CRITICAL(&nagTurnSignalMux);
+  return blocks;
+}
+
+static bool nagTurnSignalActiveSnapshot() {
+  return nagTurnSignalBlocksTorque((uint32_t)millis());
+}
+
 // ── Nag process frame from MCP2515 ──
 
 static void nagProcessMcpFrame(const struct can_frame& rxf) {
@@ -1954,6 +1981,15 @@ static void nagProcessMcpFrame(const struct can_frame& rxf) {
     if (modeNow == MODE_H && eligibility != NAG_SKIP_SELF_FRAME)
       nagHumanRuntimeReset(false);
     nagDiagRecordSkip(eligibility, nowMs);
+    return;
+  }
+
+  // Driver-operated turn stalk held: an injected torque here disengages AP mid
+  // lane change, so hold the injection and resume on the first frame after the
+  // stalk is idle again. Mode H is reset like any other real gate closure.
+  if (nagTurnSignalBlocksTorque(nowMs)) {
+    if (modeNow == MODE_H) nagHumanRuntimeReset(false);
+    nagDiagRecordSkip(NAG_SKIP_TURN_SIGNAL, nowMs);
     return;
   }
 
