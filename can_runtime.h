@@ -138,6 +138,9 @@ static void invalidateCanTxStateInternal(uint8_t invalidatedBusMask) {
   cksumSelfTest = false;
   memset(realRaw249, 0, sizeof(realRaw249));
   portEXIT_CRITICAL(&blinkAMux);
+  portENTER_CRITICAL(&softStalkLcMux);
+  softStalkLaneChangeResetPure(softStalkLaneChangeState);
+  portEXIT_CRITICAL(&softStalkLcMux);
 
   portENTER_CRITICAL(&ulcSnoozeMux);
   ulcSnoozePending = false;
@@ -501,10 +504,19 @@ static void canTaskMcp(void* arg) {
       }
       if (!activeProfileIsModelS2017() && partyId == 0x3FD && rxf.can_dlc == 8)
         visionControlObserveBody(rxf, countryRxEpoch, prefetchedRxMs[bi]);
-      // Observe the physical stalk nibble before any topology/transport gate:
-      // Legacy Model Y carries 0x249 on Body CAN A, YL on VH CAN B.
-      if (!activeProfileIsModelS2017() && partyId == LEFTSTALK_ID && rxf.can_dlc >= 3)
+      // Observe and consume the physical stalk nibble on standard 3/Y CAN A.
+      // Legacy Model Y can expose 0x249 on Body or Party depending on the
+      // harness; YL keeps its VH CAN B route. Party+Chassis stores turn variant
+      // UNSET, so do not require TURN_SIGNAL_STALK for that topology.
+      if (!activeProfileIsModelS2017() && partyId == LEFTSTALK_ID && rxf.can_dlc >= 3) {
         softStalkLaneChangeObserveFrame(rxf.data, rxf.can_dlc, frameNow);
+        if (!activeProfileUsesYlTopology() &&
+            (activeCanAIsParty() ||
+             (activeCanAIsBody() &&
+              activeTurnSignalVariant == TURN_SIGNAL_STALK))) {
+          handle249OnCanA(rxf.data, rxf.can_dlc);
+        }
+      }
       if (activeCanAIsParty()) {
         // Party CAN on CAN A: Nag Killer is topology-gated. Keep YL-only
         // DAS/Summon/visual-debug behavior explicitly model-gated so selecting
@@ -523,9 +535,6 @@ static void canTaskMcp(void* arg) {
           (void)nagProcessTsl9Mcp(rxf);
         if (partyId == UI_POWERTRAIN_ID && rxf.can_dlc == 8 && activeProfilePedalMapSupported())
           handlePedalMap334OnCanA(rxf);
-        if (partyId == LEFTSTALK_ID && rxf.can_dlc >= 3 &&
-            activeTurnSignalVariant == TURN_SIGNAL_STALK)
-          handle249OnCanA(rxf.data, rxf.can_dlc);
         if (partyId == VCLEFT_SWITCH_ID && rxf.can_dlc >= 8 && activeTurnSignalVariant == TURN_SIGNAL_STALKLESS)
           handle3C2OnCanA(rxf);
         if (partyId == VCLEFT_SWITCH_ID && rxf.can_dlc >= 8 &&

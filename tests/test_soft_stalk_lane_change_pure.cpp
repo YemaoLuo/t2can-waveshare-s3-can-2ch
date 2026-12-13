@@ -61,10 +61,29 @@ int main() {
   uint8_t dir = 0u;
   uint8_t f[8] = {0};
   assert(!softStalkLaneChangeIndicatorDirPure(f, 8, dir));
+  assert(softStalkLaneChangeIndicatorDecodePure(f, 8, dir) && dir == 0u);
   f[0] = 0x01; assert(softStalkLaneChangeIndicatorDirPure(f, 8, dir) && dir == 1u);
   f[0] = 0x04; assert(softStalkLaneChangeIndicatorDirPure(f, 8, dir) && dir == 2u);
   f[0] = 0x11; assert(!softStalkLaneChangeIndicatorDirPure(f, 8, dir));  // hazard
+  assert(softStalkLaneChangeIndicatorDecodePure(f, 8, dir) && dir == 0u);
   f[0] = 0x01; assert(!softStalkLaneChangeIndicatorDirPure(f, 4, dir));
+
+  // 0x3F5 has its own edge latch: repeated active frames and IDLE 0x249
+  // frames must not re-arm one blink; an idle 0x3F5 frame releases it.
+  SoftStalkLaneChangeStatePure indicators = {};
+  bool newTap = false;
+  assert(softStalkLaneChangeObserveIndicatorPure(
+      indicators, 1u, 4000u, true, true, true, true, 3u, newTap) && newTap);
+  assert(!softStalkLaneChangeObserveIndicatorPure(
+      indicators, 1u, 4100u, true, true, true, true, 3u, newTap) && !newTap);
+  assert(!softStalkLaneChangeObservePure(
+      indicators, 0u, 4200u, true, true, true, true, 3u, newTap));
+  assert(!softStalkLaneChangeObserveIndicatorPure(
+      indicators, 1u, 4300u, true, true, true, true, 3u, newTap) && !newTap);
+  assert(!softStalkLaneChangeObserveIndicatorPure(
+      indicators, 0u, 4900u, true, true, true, true, 3u, newTap) && !newTap);
+  assert(softStalkLaneChangeObserveIndicatorPure(
+      indicators, 1u, 5000u, true, true, true, true, 3u, newTap) && newTap);
 
   std::printf("soft stalk lane change gating: PASS\n");
   return 0;

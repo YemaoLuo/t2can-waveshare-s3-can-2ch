@@ -319,6 +319,7 @@ struct BlinkerTxRequestStatePure {
   uint32_t requestedMs;
   uint32_t lastToken[2];
   bool pendingFullDetent;
+  bool pendingFromLightTap;
 };
 
 struct BlinkerTxConsumeResultPure {
@@ -337,7 +338,8 @@ struct BlinkerTxModeTransitionPure {
 static inline bool blinkerTxArmPure(BlinkerTxRequestStatePure &state,
                                     uint8_t dir, uint8_t source,
                                     uint32_t eventToken, uint32_t now,
-                                    bool fullDetent = false) {
+                                    bool fullDetent = false,
+                                    bool fromLightTap = false) {
   if ((dir != 1 && dir != 2) ||
       (source != BLINKER_TX_SOURCE_AUTO_PURE &&
        source != BLINKER_TX_SOURCE_S3XY_PURE)) {
@@ -350,25 +352,52 @@ static inline bool blinkerTxArmPure(BlinkerTxRequestStatePure &state,
   state.pendingSource = source;
   state.requestedMs = now;
   state.pendingFullDetent = fullDetent;
+  state.pendingFromLightTap = fromLightTap;
   return true;
 }
 
 static inline BlinkerTxConsumeResultPure blinkerTxConsumeStockPure(
     BlinkerTxRequestStatePure &state, uint32_t now,
-    bool physicalStalkIdle, uint32_t timeoutMs) {
+    bool physicalStalkIdle, uint32_t timeoutMs,
+    uint8_t physicalTurn = 0u) {
   BlinkerTxConsumeResultPure result = {};
   if (state.pendingDir == 0) return result;
 
   const uint8_t dir = state.pendingDir;
   const uint8_t source = state.pendingSource;
   const bool fullDetent = state.pendingFullDetent;
+  const bool fromLightTap = state.pendingFromLightTap;
   const uint32_t age = (uint32_t)(now - state.requestedMs);
+  if (age > timeoutMs) {
+    state.pendingDir = 0;
+    state.pendingSource = BLINKER_TX_SOURCE_NONE_PURE;
+    state.requestedMs = 0;
+    state.pendingFullDetent = false;
+    state.pendingFromLightTap = false;
+    return result;
+  }
+  // A soft-stalk upgrade is armed from the same light-tap frame that consumes
+  // it. Accept IDLE (the following stock frame) or the same light detent.
+  // Opposite-direction, full-detent, SNA or other physical activity cancels.
+  if (!physicalStalkIdle) {
+    const bool sameLightHold = fromLightTap &&
+        ((dir == 1u && (physicalTurn == 1u || physicalTurn == 3u || physicalTurn == 6u)) ||
+         (dir == 2u && physicalTurn == 2u));
+    if (!sameLightHold) {
+      state.pendingDir = 0;
+      state.pendingSource = BLINKER_TX_SOURCE_NONE_PURE;
+      state.requestedMs = 0;
+      state.pendingFullDetent = false;
+      state.pendingFromLightTap = false;
+      return result;
+    }
+  }
+
   state.pendingDir = 0;
   state.pendingSource = BLINKER_TX_SOURCE_NONE_PURE;
   state.requestedMs = 0;
   state.pendingFullDetent = false;
-  if (!physicalStalkIdle || age > timeoutMs) return result;
-
+  state.pendingFromLightTap = false;
   result.transmit = true;
   result.dir = dir;
   result.source = source;

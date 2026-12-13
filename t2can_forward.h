@@ -225,6 +225,7 @@ static void handle249OnCanB(const uint8_t *data, uint8_t dlc);
 static void handle249OnCanA(const uint8_t *data, uint8_t dlc);
 static void softStalkLaneChangeObserveFrame(const uint8_t *data, uint8_t dlc, uint32_t now);
 static void softStalkLaneChangeObserve(uint8_t turn, uint32_t now);
+static void softStalkLaneChangeObserveIndicator(uint8_t dir, uint32_t now);
 static void handle3C2OnCanA(const struct can_frame &incoming);
 static void handleDriverWindowLab3C2CanB(const twai_message_t &incoming);
 static void driverWindowLabResetRuntime();

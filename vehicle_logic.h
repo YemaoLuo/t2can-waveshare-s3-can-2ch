@@ -863,6 +863,7 @@ static inline void blinkerTxClearPendingSourceLocked(uint8_t source) {
   blinkerTxRequestState.pendingSource = BLINKER_TX_SOURCE_NONE_PURE;
   blinkerTxRequestState.requestedMs = 0;
   blinkerTxRequestState.pendingFullDetent = false;
+  blinkerTxRequestState.pendingFromLightTap = false;
 }
 
 static inline void blinkerTxRecordLocked(uint8_t dir, uint8_t source,
@@ -1115,6 +1116,7 @@ static volatile uint8_t uiAutoLaneChangeTargetBus = UI_AUTO_LC_BUS_BOTH_PURE;
 // Light-stalk tap -> full-detent upgrade. Only with AP lane change enabled and
 // only in strict auto steer (DAS state 3). Never in NOA/EAP/FSD.
 static volatile bool uiSoftStalkLaneChangeEnabled = false;
+static portMUX_TYPE softStalkLcMux = portMUX_INITIALIZER_UNLOCKED;
 static SoftStalkLaneChangeStatePure softStalkLaneChangeState = {};
 static volatile uint32_t softStalkLcDetected = 0;
 static volatile uint32_t softStalkLcArmed = 0;
@@ -2162,11 +2164,14 @@ static bool blinkerTxSetMode(uint8_t requested) {
 }
 
 static bool requestBlinkerTx(uint8_t dir, uint8_t source,
-                             uint32_t eventToken, uint32_t now, bool fullDetent = false) {
+                             uint32_t eventToken, uint32_t now,
+                             bool fullDetent = false,
+                             bool fromLightTap = false) {
   portENTER_CRITICAL(&blinkAMux);
   const uint8_t effective = blinkerTxMode;
   const bool accepted = effective == BLINKER_TX_MODE_SINGLE_PURE
-      ? blinkerTxArmPure(blinkerTxRequestState, dir, source, eventToken, now, fullDetent)
+      ? blinkerTxArmPure(blinkerTxRequestState, dir, source, eventToken, now,
+                         fullDetent, fromLightTap)
       : blinkerLegacyStartLocked(dir, source, now, fullDetent);
   if (accepted) {
     blinkerTxRequestCount++;
@@ -2180,6 +2185,7 @@ static bool requestBlinkerTx(uint8_t dir, uint8_t source,
 }
 
 static void softStalkLaneChangeObserve(uint8_t turn, uint32_t now);
+static void softStalkLaneChangeObserveIndicator(uint8_t dir, uint32_t now);
 
 // Decode the stock 0x249 turn nibble at the raw CAN entry point. This is
 // intentionally independent of the blinker transport-variant gate so a light
@@ -2197,32 +2203,9 @@ static void softStalkLaneChangeObserveFrame(const uint8_t *data, uint8_t dlc,
 // S3XY request used by the explicit AP lane-change button. The request goes
 // through the shared stock-synchronised TX queue, so arbitration with Auto
 // Blinker and the TX barrier stays unchanged.
-static void softStalkLaneChangeObserve(uint8_t turn, uint32_t now) {
-  bool featureEnabled, apLaneChangeEnabled;
-  portENTER_CRITICAL(&autoLc293Mux);
-  featureEnabled = uiSoftStalkLaneChangeEnabled;
-  apLaneChangeEnabled = uiAutoLaneChangeEnabled;
-  portEXIT_CRITICAL(&autoLc293Mux);
-  bool dasValid;
-  uint8_t dasState4;
-  portENTER_CRITICAL(&stateMux);
-  dasValid = dasAutopilotStateValid;
-  dasState4 = dasAutopilotState4;
-  portEXIT_CRITICAL(&stateMux);
-  // Stalkless cars have no 0x249 to act on; UNSET still allows detection so a
-  // profile that has not been explicitly configured is not silently blind.
-  const bool supported = !activeProfileIsModelS2017() &&
-      activeTurnSignalVariant != TURN_SIGNAL_STALKLESS;
-  // Raw observation is recorded on every frame so WebUI can show what the
-  // detector actually saw even while all gates are closed.
-  softStalkLcRawLast = turn;
-  softStalkLcDasLast = dasState4;
-  softStalkLcDasValid = dasValid;
-  if (turn < 16u) softStalkLcSeenMask |= (1u << turn);
-  bool newTap = false;
-  const bool arm = softStalkLaneChangeObservePure(
-      softStalkLaneChangeState, turn, now, featureEnabled,
-      apLaneChangeEnabled, supported, dasValid, dasState4, newTap);
+static void softStalkLaneChangeProcessTap(
+    uint8_t dir, uint32_t now, bool featureEnabled, bool apLaneChangeEnabled,
+    bool supported, bool newTap, bool arm) {
   if (!newTap) return;
   softStalkLcDetected++;
   softStalkLcLastMs = now;
@@ -2235,19 +2218,77 @@ static void softStalkLaneChangeObserve(uint8_t turn, uint32_t now) {
     return;
   }
 
-  const uint8_t dir = softStalkLaneChangeLightTurnDirPure(turn);
   uint32_t eventToken;
   portENTER_CRITICAL(&blinkAMux);
   eventToken = blinkerNextEventTokenLocked(s3xyBlinkerEventToken);
   portEXIT_CRITICAL(&blinkAMux);
   if (requestBlinkerTx(dir, BLINKER_TX_SOURCE_S3XY_PURE,
-                       eventToken, now, true)) {
+                       eventToken, now, true, true)) {
     softStalkLcArmed++;
     softStalkLcLastReason = SOFT_LC_BLOCK_NONE;
   } else {
     softStalkLcBlocked++;
     softStalkLcLastReason = SOFT_LC_BLOCK_TX;
   }
+}
+
+static void softStalkLaneChangeObserve(uint8_t turn, uint32_t now) {
+  bool featureEnabled, apLaneChangeEnabled;
+  portENTER_CRITICAL(&autoLc293Mux);
+  featureEnabled = uiSoftStalkLaneChangeEnabled;
+  apLaneChangeEnabled = uiAutoLaneChangeEnabled;
+  portEXIT_CRITICAL(&autoLc293Mux);
+  bool dasValid;
+  uint8_t dasState4;
+  portENTER_CRITICAL(&stateMux);
+  dasValid = dasAutopilotStateValid;
+  dasState4 = dasAutopilotState4;
+  portEXIT_CRITICAL(&stateMux);
+  // Stalkless cars have no 0x249 to act on; UNSET is valid for Party+Chassis
+  // and for an unconfigured Legacy profile, so detection is not silently blind.
+  const bool supported = !activeProfileIsModelS2017() &&
+      activeTurnSignalVariant != TURN_SIGNAL_STALKLESS;
+  // Raw observation is recorded on every 0x249 frame so WebUI can show what
+  // that source saw even while all gates are closed.
+  softStalkLcRawLast = turn;
+  softStalkLcDasLast = dasState4;
+  softStalkLcDasValid = dasValid;
+  if (turn < 16u) softStalkLcSeenMask |= (1u << turn);
+  bool newTap = false;
+  bool arm;
+  portENTER_CRITICAL(&softStalkLcMux);
+  arm = softStalkLaneChangeObservePure(
+      softStalkLaneChangeState, turn, now, featureEnabled,
+      apLaneChangeEnabled, supported, dasValid, dasState4, newTap);
+  portEXIT_CRITICAL(&softStalkLcMux);
+  softStalkLaneChangeProcessTap(
+      softStalkLaneChangeLightTurnDirPure(turn), now, featureEnabled,
+      apLaneChangeEnabled, supported, newTap, arm);
+}
+
+static void softStalkLaneChangeObserveIndicator(uint8_t dir, uint32_t now) {
+  bool featureEnabled, apLaneChangeEnabled;
+  portENTER_CRITICAL(&autoLc293Mux);
+  featureEnabled = uiSoftStalkLaneChangeEnabled;
+  apLaneChangeEnabled = uiAutoLaneChangeEnabled;
+  portEXIT_CRITICAL(&autoLc293Mux);
+  bool dasValid;
+  uint8_t dasState4;
+  portENTER_CRITICAL(&stateMux);
+  dasValid = dasAutopilotStateValid;
+  dasState4 = dasAutopilotState4;
+  portEXIT_CRITICAL(&stateMux);
+  const bool supported = !activeProfileIsModelS2017() &&
+      activeTurnSignalVariant != TURN_SIGNAL_STALKLESS;
+  bool newTap = false;
+  bool arm;
+  portENTER_CRITICAL(&softStalkLcMux);
+  arm = softStalkLaneChangeObserveIndicatorPure(
+      softStalkLaneChangeState, dir, now, featureEnabled,
+      apLaneChangeEnabled, supported, dasValid, dasState4, newTap);
+  portEXIT_CRITICAL(&softStalkLcMux);
+  softStalkLaneChangeProcessTap(dir, now, featureEnabled, apLaneChangeEnabled,
+                                supported, newTap, arm);
 }
 
 // Read a real 0x249, align the injected counter, and atomically consume at
@@ -2301,7 +2342,7 @@ static BlinkerTxConsumeResultPure observe249AndTakeBlinkerRequest(
   }
   consumed = blinkerTxConsumeStockPure(
       blinkerTxRequestState, now, turn == STALK_IDLE,
-      BLINKA_S3XY_STOCK_TIMEOUT_MS);
+      BLINKA_S3XY_STOCK_TIMEOUT_MS, turn);
   if (pendingDir != 0 && !consumed.transmit) {
     blinkerTxBlockedCount++;
     blinkerTxRecordLocked(pendingDir, pendingSource, 4);
@@ -3192,7 +3233,9 @@ static void blinkATxTick() {
     sendStalkFrameCanB(turn, txEpoch, false);
   } else if (activeProfileIsYl())
     sendStalkFrameCanB(turn, txEpoch, directUser);
-  else if (activeCanAIsBody() || activeProfileIsModelS2017()) sendStalkFrameCanA(turn, txEpoch, directUser);
+  else if (activeCanAIsBody() || activeCanAIsParty() ||
+           activeProfileIsModelS2017())
+    sendStalkFrameCanA(turn, txEpoch, directUser);
 }
 
 // Legacy 0x3F8 ULC injection remains removed; LAB provides only the

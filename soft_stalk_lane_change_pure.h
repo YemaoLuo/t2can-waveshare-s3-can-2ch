@@ -28,12 +28,14 @@ enum SoftStalkLcBlockPure : uint8_t {
 };
 
 struct SoftStalkLaneChangeStatePure {
-  uint8_t lastDir;       // direction of the last observed light tap
-  uint32_t lastTriggerMs;
+  uint8_t lastDir;           // last observed 0x249 stalk direction
+  uint8_t lastIndicatorDir;  // last unambiguous 0x3F5 indicator direction
+  uint32_t lastTriggerMs;    // shared debounce across both input sources
 };
 
 static inline void softStalkLaneChangeResetPure(SoftStalkLaneChangeStatePure &s) {
   s.lastDir = 0u;
+  s.lastIndicatorDir = 0u;
   s.lastTriggerMs = 0u;
 }
 
@@ -48,19 +50,29 @@ static inline uint8_t softStalkLaneChangeLightTurnDirPure(uint8_t turn) {
 // not wired to either input. VCFRONT_lighting 0x3F5 is on Chassis CAN B and its
 // indicator request is asserted for the whole blink cycle. Hazard (both sides)
 // is ignored because it has no lane-change direction.
-static inline bool softStalkLaneChangeIndicatorDirPure(const uint8_t *data,
-                                                       uint8_t dlc,
-                                                       uint8_t &dirOut) {
+// Decode a complete indicator payload. dirOut is zero for a valid idle,
+// hazard or simultaneous left+right frame. Invalid values return false and
+// must not clear an existing edge latch.
+static inline bool softStalkLaneChangeIndicatorDecodePure(const uint8_t *data,
+                                                           uint8_t dlc,
+                                                           uint8_t &dirOut) {
   dirOut = 0u;
   if (!data || dlc < 8u) return false;
   const uint8_t left = data[0] & 0x03u;
   const uint8_t right = (uint8_t)((data[0] >> 2) & 0x03u);
   const uint8_t hazard = (uint8_t)((data[0] >> 4) & 0x0Fu);
   if (left > 2u || right > 2u) return false;
-  if (hazard != 0u || (left != 0u && right != 0u)) return false;
+  if (hazard != 0u || (left != 0u && right != 0u)) return true;
   if (left != 0u) { dirOut = 1u; return true; }
   if (right != 0u) { dirOut = 2u; return true; }
-  return false;
+  return true;
+}
+
+static inline bool softStalkLaneChangeIndicatorDirPure(const uint8_t *data,
+                                                       uint8_t dlc,
+                                                       uint8_t &dirOut) {
+  const bool valid = softStalkLaneChangeIndicatorDecodePure(data, dlc, dirOut);
+  return valid && dirOut != 0u;
 }
 
 // AP covers both AUTOSTEER (3) and AUTOSTEER-RESTRICTED (4). NOA (5) and FSD
@@ -88,5 +100,27 @@ static inline bool softStalkLaneChangeObservePure(
   newTapOut = true;
   if (!featureEnabled || !apLaneChangeEnabled || !stalkSupported) return false;
   // AP autosteer only: NOA(5), EAP and FSD states are left untouched.
+  return softStalkLaneChangeDasAllowsPure(dasValid, dasState4);
+}
+
+// 0x3F5 remains asserted for the complete blink cycle, so only its first
+// active frame after an idle/invalid/hazard interval is a tap. Its latch is
+// independent from 0x249: an idle 0x249 frame while the indicator is still on
+// must not re-arm the same blink. The two sources still share debounce.
+static inline bool softStalkLaneChangeObserveIndicatorPure(
+    SoftStalkLaneChangeStatePure &s, uint8_t dir, uint32_t now,
+    bool featureEnabled, bool apLaneChangeEnabled, bool stalkSupported,
+    bool dasValid, uint8_t dasState4, bool &newTapOut) {
+  newTapOut = false;
+  if (dir == 0u) {
+    s.lastIndicatorDir = 0u;
+    return false;
+  }
+  if (dir == s.lastIndicatorDir) return false;
+  s.lastIndicatorDir = dir;
+  if ((uint32_t)(now - s.lastTriggerMs) < SOFT_STALK_LC_DEBOUNCE_MS_PURE) return false;
+  s.lastTriggerMs = now;
+  newTapOut = true;
+  if (!featureEnabled || !apLaneChangeEnabled || !stalkSupported) return false;
   return softStalkLaneChangeDasAllowsPure(dasValid, dasState4);
 }
