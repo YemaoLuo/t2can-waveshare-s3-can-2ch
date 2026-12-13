@@ -1844,6 +1844,11 @@ static void nagTurnSignalObserveIndicator(const uint8_t *data, uint8_t dlc,
   portENTER_CRITICAL(&nagTurnSignalMux);
   nagTurnSignalObserveIndicatorPure(nagTurnSignalState, active, now);
   portEXIT_CRITICAL(&nagTurnSignalMux);
+  // Party+Chassis profiles may not see the Body 0x249 stalk frame at all.
+  // A rising indicator request on Chassis 0x3F5 is the fallback light tap.
+  uint8_t dir = 0u;
+  if (softStalkLaneChangeIndicatorDirPure(data, dlc, dir))
+    softStalkLaneChangeObserve(dir == 1u ? 6u : 2u, now);
 }
 
 static void nagTurnSignalObserveStalk(uint8_t stalkTurn, uint32_t now) {

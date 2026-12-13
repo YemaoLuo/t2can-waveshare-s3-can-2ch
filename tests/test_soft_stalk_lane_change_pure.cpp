@@ -58,6 +58,14 @@ int main() {
   assert(!observe(s, 8u, 3000u, true, true, true, true, 3u));
   assert(!observe(s, 4u, 3100u, true, true, true, true, 3u));
 
+  uint8_t dir = 0u;
+  uint8_t f[8] = {0};
+  assert(!softStalkLaneChangeIndicatorDirPure(f, 8, dir));
+  f[0] = 0x01; assert(softStalkLaneChangeIndicatorDirPure(f, 8, dir) && dir == 1u);
+  f[0] = 0x04; assert(softStalkLaneChangeIndicatorDirPure(f, 8, dir) && dir == 2u);
+  f[0] = 0x11; assert(!softStalkLaneChangeIndicatorDirPure(f, 8, dir));  // hazard
+  f[0] = 0x01; assert(!softStalkLaneChangeIndicatorDirPure(f, 4, dir));
+
   std::printf("soft stalk lane change gating: PASS\n");
   return 0;
 }

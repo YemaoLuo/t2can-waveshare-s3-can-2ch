@@ -501,6 +501,10 @@ static void canTaskMcp(void* arg) {
       }
       if (!activeProfileIsModelS2017() && partyId == 0x3FD && rxf.can_dlc == 8)
         visionControlObserveBody(rxf, countryRxEpoch, prefetchedRxMs[bi]);
+      // Observe the physical stalk nibble before any topology/transport gate:
+      // Legacy Model Y carries 0x249 on Body CAN A, YL on VH CAN B.
+      if (!activeProfileIsModelS2017() && partyId == LEFTSTALK_ID && rxf.can_dlc >= 3)
+        softStalkLaneChangeObserveFrame(rxf.data, rxf.can_dlc, frameNow);
       if (activeCanAIsParty()) {
         // Party CAN on CAN A: Nag Killer is topology-gated. Keep YL-only
         // DAS/Summon/visual-debug behavior explicitly model-gated so selecting
@@ -519,11 +523,9 @@ static void canTaskMcp(void* arg) {
           (void)nagProcessTsl9Mcp(rxf);
         if (partyId == UI_POWERTRAIN_ID && rxf.can_dlc == 8 && activeProfilePedalMapSupported())
           handlePedalMap334OnCanA(rxf);
-        if (partyId == LEFTSTALK_ID && rxf.can_dlc >= 3) {
-          softStalkLaneChangeObserveFrame(rxf.data, rxf.can_dlc, frameNow);
-          if (activeTurnSignalVariant == TURN_SIGNAL_STALK)
-            handle249OnCanA(rxf.data, rxf.can_dlc);
-        }
+        if (partyId == LEFTSTALK_ID && rxf.can_dlc >= 3 &&
+            activeTurnSignalVariant == TURN_SIGNAL_STALK)
+          handle249OnCanA(rxf.data, rxf.can_dlc);
         if (partyId == VCLEFT_SWITCH_ID && rxf.can_dlc >= 8 && activeTurnSignalVariant == TURN_SIGNAL_STALKLESS)
           handle3C2OnCanA(rxf);
         if (partyId == VCLEFT_SWITCH_ID && rxf.can_dlc >= 8 &&

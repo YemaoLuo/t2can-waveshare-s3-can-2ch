@@ -44,6 +44,25 @@ static inline uint8_t softStalkLaneChangeLightTurnDirPure(uint8_t turn) {
   return 0u;
 }
 
+// Fallback input for Party+Chassis setups where the Body 0x249 stalk frame is
+// not wired to either input. VCFRONT_lighting 0x3F5 is on Chassis CAN B and its
+// indicator request is asserted for the whole blink cycle. Hazard (both sides)
+// is ignored because it has no lane-change direction.
+static inline bool softStalkLaneChangeIndicatorDirPure(const uint8_t *data,
+                                                       uint8_t dlc,
+                                                       uint8_t &dirOut) {
+  dirOut = 0u;
+  if (!data || dlc < 8u) return false;
+  const uint8_t left = data[0] & 0x03u;
+  const uint8_t right = (uint8_t)((data[0] >> 2) & 0x03u);
+  const uint8_t hazard = (uint8_t)((data[0] >> 4) & 0x0Fu);
+  if (left > 2u || right > 2u) return false;
+  if (hazard != 0u || (left != 0u && right != 0u)) return false;
+  if (left != 0u) { dirOut = 1u; return true; }
+  if (right != 0u) { dirOut = 2u; return true; }
+  return false;
+}
+
 // AP covers both AUTOSTEER (3) and AUTOSTEER-RESTRICTED (4). NOA (5) and FSD
 // (6) are deliberately excluded so their lane-change logic is untouched.
 static inline bool softStalkLaneChangeDasAllowsPure(bool dasValid, uint8_t dasState4) {
