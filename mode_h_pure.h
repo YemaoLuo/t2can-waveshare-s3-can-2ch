@@ -51,7 +51,9 @@ enum ModeHBaseBlockReasonPure : uint8_t {
   MH_BLOCK_RUN_GATE = 1,
   MH_BLOCK_SPEED_STALE = 2,
   MH_BLOCK_STOPPED = 3,
-  MH_BLOCK_MOVE_CONFIRMING = 4
+  MH_BLOCK_MOVE_CONFIRMING = 4,
+  // AP turn signal on: torque is held off in WAIT until the indicator clears.
+  MH_BLOCK_TURN_SIGNAL = 5
 };
 
 struct ModeHBaseConfigPure {
@@ -476,6 +478,10 @@ struct ModeHStatePure {
   uint32_t visualRescuePendingSinceMs;
   uint32_t visualRescueCount;
   bool visualRescuePending;
+  // AP turn-signal hold: WAIT with zero injected torque while the driver has
+  // an indicator on. The event session survives, so torque resumes on the
+  // first frame after the indicator clears.
+  bool turnSignalHold;
 };
 
 static inline ModeHConfigPure modeHDefaultConfigPure() {
@@ -485,10 +491,14 @@ static inline ModeHConfigPure modeHDefaultConfigPure() {
   c.base = modeHBaseRev1PlusConfigPure();
   c.base.peakMinRaw = 180u;              // 1.80 Nm
   c.base.peakMaxRaw = 260u;              // 2.60 Nm
-  c.base.waitMinMs = 900u;               // 0.90 s
-  c.base.waitMaxMs = 3000u;              // 3.00 s
-  c.base.refractoryMinMs = 500u;         // 0.50 s
-  c.base.refractoryMaxMs = 1500u;        // 1.50 s
+  // Shorter idle (WAIT/REFRACTORY) windows and a longer torque plateau: the
+  // car sees hands-on torque more often and for longer per event.
+  c.base.waitMinMs = 500u;               // 0.50 s
+  c.base.waitMaxMs = 1500u;              // 1.50 s
+  c.base.interactMinMs = 1100u;          // 1.10 s
+  c.base.interactMaxMs = 1900u;          // 1.90 s
+  c.base.refractoryMinMs = 400u;         // 0.40 s
+  c.base.refractoryMaxMs = 900u;         // 0.90 s
   c.base.directionPersistencePct = 0u;   // Rev.4 uses fixed 80/20 direction bias.
   c.base.hoOverridePct = 0u;             // Rev.4 owns the HO decision below.
   c.carrierMinRaw = 10u;                 // 0.10 Nm
@@ -497,7 +507,7 @@ static inline ModeHConfigPure modeHDefaultConfigPure() {
   c.ho1ThresholdRaw = 40u;               // 0.40 Nm
   c.ho2ThresholdRaw = 200u;              // 2.00 Nm
   c.visualRescueEnabled = true;
-  c.visualRescueDelayMs = 500u;
+  c.visualRescueDelayMs = 150u;          // 0.15 s: rescue torque almost at once
   return c;
 }
 
@@ -523,6 +533,23 @@ static inline bool modeHMigrateV17DefaultPure(ModeHConfigPure &c) {
       c.ho1ThresholdRaw == 40u && c.ho2ThresholdRaw == 175u &&
       c.visualRescueEnabled && c.visualRescueDelayMs == 500u;
   if (!exactV17Default) return false;
+  c = modeHDefaultConfigPure();
+  return true;
+}
+
+// Promotes the exact pre-turn-signal-hold default profile to the current
+// defaults: shorter idle windows, longer torque plateau and a faster visual
+// rescue. Any custom Rev.4 tuning is preserved untouched.
+static inline bool modeHMigrateTurnSignalDefaultPure(ModeHConfigPure &c) {
+  const bool exactPreviousDefault =
+      c.base.peakMinRaw == 180u && c.base.peakMaxRaw == 260u &&
+      c.base.waitMinMs == 900u && c.base.waitMaxMs == 3000u &&
+      c.base.refractoryMinMs == 500u && c.base.refractoryMaxMs == 1500u &&
+      c.carrierMinRaw == 10u && c.carrierMaxRaw == 60u &&
+      c.hoPolicy == MH_HO_TIERED_1_2 &&
+      c.ho1ThresholdRaw == 40u && c.ho2ThresholdRaw == 200u &&
+      c.visualRescueEnabled && c.visualRescueDelayMs == 500u;
+  if (!exactPreviousDefault) return false;
   c = modeHDefaultConfigPure();
   return true;
 }
@@ -566,6 +593,7 @@ static inline void modeHResetRuntimePure(ModeHStatePure &s, uint8_t phase) {
   s.visualRescueCount = visualRescueCount;
   s.visualRescuePendingSinceMs = 0u;
   s.visualRescuePending = false;
+  s.turnSignalHold = false;
 }
 
 static inline void modeHReseedPure(ModeHStatePure &s, uint32_t seed) {
@@ -636,6 +664,46 @@ static inline void modeHBeginVisualRescuePeakPure(
   s.visualRescueCount++;
 }
 
+// AP turn-signal hold: drop into WAIT with zero injected torque. The event
+// session is kept alive (no reseed, no event-count change), so the release
+// below can give torque back on the very next frame.
+static inline void modeHBeginTurnSignalHoldPure(
+    ModeHStatePure &s, const ModeHConfigPure &c, uint32_t nowMs) {
+  if (s.turnSignalHold) return;
+  s.turnSignalHold = true;
+  s.base.event = modeHGenerateEventPure(s, c);
+  s.base.eventValid = true;
+  s.base.phase = MH_WAIT;
+  s.base.phaseStartMs = nowMs;
+  s.base.eventStartMs = 0u;
+  if (s.base.sessionStartMs == 0u) s.base.sessionStartMs = nowMs;
+  s.base.carrier = false;
+  s.base.outputRaw = MODE_H_BASE_TORQUE_CENTER_RAW;
+  s.lastCarrierApplied = false;
+  s.rampOutTargetValid = false;
+}
+
+// Indicator cleared: torque resumes immediately by ramping in from the stock
+// value instead of waiting out a fresh idle window.
+static inline void modeHResumeAfterTurnSignalPure(
+    ModeHStatePure &s, const ModeHConfigPure &c, uint32_t nowMs,
+    uint16_t sourceRaw) {
+  s.turnSignalHold = false;
+  s.base.event = modeHGenerateEventPure(s, c);
+  s.base.eventValid = true;
+  s.base.phase = MH_RAMP_IN;
+  s.base.phaseStartMs = nowMs;
+  s.base.eventStartMs = nowMs;
+  if (s.base.sessionStartMs == 0u) s.base.sessionStartMs = nowMs;
+  s.base.rampBaselineRaw = sourceRaw;
+  s.base.carrier = false;
+  s.lastCarrierApplied = false;
+  s.rampOutTargetValid = false;
+  s.base.eventCount++;
+  if (s.base.event.type == MH_EVENT_CORRECTION) s.base.correctionCount++;
+  else s.base.simpleCount++;
+}
+
 static inline bool modeHUpdateVisualRescuePure(
     ModeHStatePure &s,
     const ModeHConfigPure &c,
@@ -690,7 +758,8 @@ static inline ModeHBaseStepResultPure modeHStepPure(
     uint16_t speedRaw,
     uint32_t visualWarningEpoch = 0u,
     uint32_t visualWarningEnterMs = 0u,
-    bool visualWarningActive = false) {
+    bool visualWarningActive = false,
+    bool turnSignalHold = false) {
   ModeHBaseStepResultPure result = {};
   result.raw = sourceRaw;
   result.phase = s.base.phase;
@@ -708,10 +777,31 @@ static inline ModeHBaseStepResultPure modeHStepPure(
   if (!modeHBaseMotionAllowsPure(
           s.base, c.base, nowMs, speedValid, speedFresh, speedRaw, motionBlock)) {
     s.lastCarrierApplied = false;
+    s.turnSignalHold = false;
     result.phase = s.base.phase;
     result.motion = s.base.motion;
     result.blockReason = motionBlock;
     return result;
+  }
+
+  // AP turn signal on: stop torque on this very frame and hold in WAIT.
+  // A visual warning seen during the hold stays pending and fires on release.
+  if (turnSignalHold) {
+    modeHBeginTurnSignalHoldPure(s, c, nowMs);
+    s.base.outputRaw = sourceRaw;
+    result.tx = false;
+    result.raw = sourceRaw;
+    result.setHo = false;
+    result.hoOverrideValid = false;
+    result.hoLevel = 0u;
+    result.carrier = false;
+    result.phase = s.base.phase;
+    result.motion = s.base.motion;
+    result.blockReason = MH_BLOCK_TURN_SIGNAL;
+    return result;
+  }
+  if (s.turnSignalHold) {
+    modeHResumeAfterTurnSignalPure(s, c, nowMs, sourceRaw);
   }
 
   const bool visualRescueTriggered = modeHUpdateVisualRescuePure(

@@ -2189,6 +2189,9 @@ static BlinkerTxConsumeResultPure observe249AndTakeBlinkerRequest(
   const uint8_t turn = modelS && rawTurn == 1u ? STALK_DOWN_1 : rawTurn;
   const uint8_t ck = modelS ? data[7] : data[0];
 
+  // Mode H holds torque in a WAIT state while this stalk reports a turn signal.
+  nagTurnSignalObserveStalk(turn, (uint32_t)millis());
+
   // The validated Model YL checksum requires all four stock bytes.
   // A short/non-YL frame is still counted/observed, but cannot pass self-test.
   const bool checksumComparable = dlc >= 4;
@@ -3120,6 +3123,13 @@ static void nagApGateSnapshot(bool &validOut, bool &activeOut) {
 // NAG transport gate: inject only while the active topology has a valid
 // latched DAS state saying AP is active. YL sources that state from Party CAN;
 // Standard Party+Chassis sources it from Chassis CAN B. No AP age timeout is used.
+static void dasStateSnapshot(bool &validOut, uint8_t &state4Out) {
+    portENTER_CRITICAL(&stateMux);
+    validOut = dasAutopilotStateValid;
+    state4Out = dasAutopilotState4;
+    portEXIT_CRITICAL(&stateMux);
+}
+
 static bool nagApInjectionGateOpen() {
     bool ap, valid;
     portENTER_CRITICAL(&stateMux);

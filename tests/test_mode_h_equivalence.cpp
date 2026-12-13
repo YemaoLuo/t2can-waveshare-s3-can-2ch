@@ -140,13 +140,31 @@ static void compareState(const legacy::NagHumanV4StatePure &a,const ModeHStatePu
   SAME(visualRescuePending);
 }
 
+
+// The production engine keeps the v3.28.3 algorithm but retunes its default
+// cadence (shorter idle, longer torque plateau, faster visual rescue). These
+// helpers align only those retuned default fields so the differential still
+// compares engine behaviour rather than the intentional default change.
+static void alignLegacyToProduction(legacy::NagHumanV4ConfigPure &a,const ModeHConfigPure &b) {
+  a.base.waitMinMs=b.base.waitMinMs; a.base.waitMaxMs=b.base.waitMaxMs;
+  a.base.interactMinMs=b.base.interactMinMs; a.base.interactMaxMs=b.base.interactMaxMs;
+  a.base.refractoryMinMs=b.base.refractoryMinMs; a.base.refractoryMaxMs=b.base.refractoryMaxMs;
+  a.visualRescueDelayMs=b.visualRescueDelayMs;
+}
+static void alignProductionToLegacy(ModeHConfigPure &b,const legacy::NagHumanV4ConfigPure &a) {
+  b.base.waitMinMs=a.base.waitMinMs; b.base.waitMaxMs=a.base.waitMaxMs;
+  b.base.interactMinMs=a.base.interactMinMs; b.base.interactMaxMs=a.base.interactMaxMs;
+  b.base.refractoryMinMs=a.base.refractoryMinMs; b.base.refractoryMaxMs=a.base.refractoryMaxMs;
+  b.visualRescueDelayMs=a.visualRescueDelayMs;
+}
 static uint32_t nextRandom(uint32_t &x) { x^=x<<13;x^=x>>17;x^=x<<5;return x; }
 static void defaultsAndMigrations() {
   auto a=legacy::nagHumanV4DefaultConfigPure(); auto b=modeHDefaultConfigPure();
+  alignLegacyToProduction(a,b);
   compareConfig(a,b);
   REQUIRE(legacy::nagHumanV4ConfigValidPure(a)==modeHConfigValidPure(b));
   for(unsigned version=16;version<=17;++version) for(unsigned tweak=0;tweak<4;++tweak) {
-    a=legacy::nagHumanV4DefaultConfigPure();b=modeHDefaultConfigPure();
+    a=legacy::nagHumanV4DefaultConfigPure();b=modeHDefaultConfigPure();alignProductionToLegacy(b,a);
     if(version==16) { a.base.peakMinRaw=b.base.peakMinRaw=150;a.base.peakMaxRaw=b.base.peakMaxRaw=210;a.base.waitMaxMs=b.base.waitMaxMs=2000;a.visualRescueEnabled=b.visualRescueEnabled=false; }
     else a.ho2ThresholdRaw=b.ho2ThresholdRaw=175;
     if(tweak==1)++a.base.peakMaxRaw,++b.base.peakMaxRaw;
@@ -154,10 +172,13 @@ static void defaultsAndMigrations() {
     if(tweak==3)++a.visualRescueDelayMs,++b.visualRescueDelayMs;
     const bool x=version==16?legacy::nagHumanV4MigrateV16DefaultPure(a):legacy::nagHumanV4MigrateV17DefaultPure(a);
     const bool y=version==16?modeHMigrateV16DefaultPure(b):modeHMigrateV17DefaultPure(b);
-    REQUIRE(x==y);REQUIRE(x==(tweak==0));compareConfig(a,b);
+    REQUIRE(x==y);REQUIRE(x==(tweak==0));
+    // A successful migration restores each side's own default profile.
+    if(x&&y) alignLegacyToProduction(a,b); else alignProductionToLegacy(b,a);
+    compareConfig(a,b);
   }
   for(unsigned field=0;field<9;++field) for(unsigned value: {0u,9u,10u,80u,100u,255u,300u,2000u,65535u}) {
-    a=legacy::nagHumanV4DefaultConfigPure();b=modeHDefaultConfigPure();
+    a=legacy::nagHumanV4DefaultConfigPure();b=modeHDefaultConfigPure();alignProductionToLegacy(b,a);
     switch(field) {
       case 0:a.base.peakMinRaw=b.base.peakMinRaw=value;break;
       case 1:a.base.peakMaxRaw=b.base.peakMaxRaw=value;break;
@@ -178,6 +199,7 @@ static void defaultsAndMigrations() {
 }
 static void torqueAndHandsOn() {
   auto a=legacy::nagHumanV4DefaultConfigPure();auto b=modeHDefaultConfigPure();
+  alignLegacyToProduction(a,b);
   legacy::NagHumanV4StatePure sa{};ModeHStatePure sb{};
   legacy::nagHumanV4InitPure(sa,0);modeHInitPure(sb,0);
   for(unsigned raw=0;raw<=4095;++raw) {
@@ -196,6 +218,7 @@ static void timelines() {
   for(unsigned rollover=0;rollover<2;++rollover) for(unsigned scenario=0;scenario<4;++scenario) {
     seedContext=seedIndex==0?0u:seedIndex==1?UINT32_MAX:seedIndex*2654435761u;scenarioContext=scenario;
     auto a=legacy::nagHumanV4DefaultConfigPure();auto b=modeHDefaultConfigPure();
+    alignLegacyToProduction(a,b);
     a.hoPolicy=b.hoPolicy=policy;
     if(scenario==1) { a.base.peakMinRaw=b.base.peakMinRaw=100;a.base.peakMaxRaw=b.base.peakMaxRaw=300;a.carrierMinRaw=b.carrierMinRaw=80;a.carrierMaxRaw=b.carrierMaxRaw=80;a.visualRescueDelayMs=b.visualRescueDelayMs=0; }
     if(scenario==2) { a.visualRescueEnabled=b.visualRescueEnabled=false;a.base.correctionProbabilityPct=b.base.correctionProbabilityPct=100; }

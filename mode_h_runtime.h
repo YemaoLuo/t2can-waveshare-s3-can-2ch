@@ -64,7 +64,8 @@ static ModeHBaseStepResultPure nagHumanRuntimeStep(uint32_t nowMs,
                                                      uint16_t speedRaw,
                                                      uint32_t visualWarningEpoch,
                                                      uint32_t visualWarningEnterMs,
-                                                     bool visualWarningActive) {
+                                                     bool visualWarningActive,
+                                                     bool turnSignalHold = false) {
   ModeHBaseStepResultPure result = {};
   portENTER_CRITICAL(&nagHumanMux);
 {
@@ -74,7 +75,8 @@ static ModeHBaseStepResultPure nagHumanRuntimeStep(uint32_t nowMs,
     }
     result = modeHStepPure(modeHState, modeHConfig, nowMs,
                                 sourceRaw, runAllowed, speedValid, speedFresh, speedRaw,
-                                visualWarningEpoch, visualWarningEnterMs, visualWarningActive);
+                                visualWarningEpoch, visualWarningEnterMs, visualWarningActive,
+                                turnSignalHold);
   }
   portEXIT_CRITICAL(&nagHumanMux);
   return result;

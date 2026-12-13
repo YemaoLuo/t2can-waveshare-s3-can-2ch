@@ -990,6 +990,7 @@ static volatile uint32_t nagSkipApInactive = 0;
 static volatile uint32_t nagSkipDecision = 0;
 static volatile uint32_t nagSkipStopped = 0;
 static volatile uint32_t nagSkipSpeedStale = 0;
+static volatile uint32_t nagSkipTurnSignal = 0;
 static volatile uint32_t nagStopCarrierTxOk = 0;
 static volatile uint32_t nagBlockMutex = 0;
 static volatile uint32_t nagBlockMcpNotReady = 0;
@@ -1055,6 +1056,7 @@ static inline const char* nagSkipReasonName(uint8_t reason) {
     case NAG_SKIP_DECISION: return "MODE_DECISION";
     case NAG_SKIP_STOPPED: return "STOPPED_0_KPH";
     case NAG_SKIP_SPEED_STALE: return "SPEED_STALE";
+    case NAG_SKIP_TURN_SIGNAL: return "TURN_SIGNAL";
     default: return "NONE";
   }
 }
@@ -1085,13 +1087,15 @@ static void nagDiagRecordSkip(NagSkipReasonPure reason, uint32_t now) {
     case NAG_SKIP_DECISION: nagSkipDecision++; break;
     case NAG_SKIP_STOPPED: nagSkipStopped++; break;
     case NAG_SKIP_SPEED_STALE: nagSkipSpeedStale++; break;
+    case NAG_SKIP_TURN_SIGNAL: nagSkipTurnSignal++; break;
     default: break;
   }
   // Routine self-echo and startup/disabled skips would otherwise mask the last
   // driving-relevant interruption. Preserve them in counters, not Last Skip.
   if (reason == NAG_SKIP_HANDS_ON || reason == NAG_SKIP_AP_INVALID ||
       reason == NAG_SKIP_AP_INACTIVE || reason == NAG_SKIP_DECISION ||
-      reason == NAG_SKIP_STOPPED || reason == NAG_SKIP_SPEED_STALE) {
+      reason == NAG_SKIP_STOPPED || reason == NAG_SKIP_SPEED_STALE ||
+      reason == NAG_SKIP_TURN_SIGNAL) {
     nagLastSkipReason = (uint8_t)reason;
     nagLastSkipMs = now;
   }
@@ -1334,10 +1338,14 @@ static void nagCfgLoad() {
     nagCfg = stored.config;
     nagCfgClampAll(nagCfg);
     nagCfgApplyActiveProfilePolicy(nagCfg, true);
+    // Promote an untouched pre-turn-signal-hold default profile to the current
+    // defaults; custom Rev.4 tuning is preserved.
+    ModeHConfigPure storedHuman = stored.human;
+    (void)modeHMigrateTurnSignalDefaultPure(storedHuman);
     portENTER_CRITICAL(&nagHumanMux);
     nagHumanVariant = nagModeHVariantValidPure(stored.variant)
         ? stored.variant : nagModeHDefaultVariantPure();
-    modeHConfig = stored.human;
+    modeHConfig = storedHuman;
     modeHState = ModeHStatePure{};
     modeHInitialized = false;
     portEXIT_CRITICAL(&nagHumanMux);
@@ -1436,6 +1444,8 @@ static void nagCfgLoad() {
   // tuning survives unchanged while all profiles gain the new HO defaults.
   const bool migratedRev4V17 = nagCfgVersion < 17u && modeHMigrateV16DefaultPure(rev4Cfg);
   const bool migratedRev4V18 = nagCfgVersion < 18u && modeHMigrateV17DefaultPure(rev4Cfg);
+  // Shorter idle windows, longer torque plateau and a faster visual rescue.
+  const bool migratedRev4TurnSignal = modeHMigrateTurnSignalDefaultPure(rev4Cfg);
   if ((migratedRev4V17 || migratedRev4V18) &&
       nagCfg.modeHStopBehavior == H_STOP_STOCK_CARRIER) {
     nagCfg.modeHStopBehavior = nagModeHDefaultStopBehaviorPure();
@@ -1456,7 +1466,7 @@ static void nagCfgLoad() {
   // Profile id 1 is intentionally retained, so an OTA installation previously
   // selecting Rev.1 Plus moves to Rev.4 without creating a fifth profile id.
   if (nagCfgVersion < 20u || migratedRev4V17 || migratedRev4V18 ||
-      profileMethodMigrated) {
+      migratedRev4TurnSignal || profileMethodMigrated) {
     // One durable snapshot; a failed migration leaves the legacy keys intact.
     (void)nagCfgSave();
   }
@@ -1819,6 +1829,36 @@ static bool nagProcessTsl9Twai399(const twai_message_t &src) {
   return ok;
 }
 
+// ── Nag turn-signal hold ──
+// AP (auto steer) only: an injected torque while the driver has a turn signal
+// on disengages AP mid lane change. Mode H parks in WAIT with zero injected
+// torque the instant the indicator goes on and gives torque back on the first
+// frame after it clears. NOA/EAP keeps standard Mode H.
+static portMUX_TYPE nagTurnSignalMux = portMUX_INITIALIZER_UNLOCKED;
+static NagTurnSignalStatePure nagTurnSignalState = {};
+
+static void nagTurnSignalObserveIndicator(const uint8_t *data, uint8_t dlc,
+                                          uint32_t now) {
+  bool active = false;
+  if (!nagTurnIndicatorActivePure(data, dlc, active)) return;
+  portENTER_CRITICAL(&nagTurnSignalMux);
+  nagTurnSignalObserveIndicatorPure(nagTurnSignalState, active, now);
+  portEXIT_CRITICAL(&nagTurnSignalMux);
+}
+
+static void nagTurnSignalObserveStalk(uint8_t stalkTurn, uint32_t now) {
+  portENTER_CRITICAL(&nagTurnSignalMux);
+  nagTurnSignalObserveStalkPure(nagTurnSignalState, stalkTurn, now);
+  portEXIT_CRITICAL(&nagTurnSignalMux);
+}
+
+static bool nagTurnSignalActiveSnapshot(uint32_t now) {
+  portENTER_CRITICAL(&nagTurnSignalMux);
+  const bool active = nagTurnSignalActivePure(nagTurnSignalState, now);
+  portEXIT_CRITICAL(&nagTurnSignalMux);
+  return active;
+}
+
 // ── Nag process frame from MCP2515 ──
 
 static void nagProcessMcpFrame(const struct can_frame& rxf) {
@@ -1985,8 +2025,22 @@ static void nagProcessMcpFrame(const struct can_frame& rxf) {
   if (modeNow == MODE_H) {
     const uint16_t motionSpeedRaw = activeProfileIsModelS2017()
         ? nagModelSSpeedForMotionGatePure(speedRaw) : speedRaw;
+    // AP only: NOA/EAP keeps standard Mode H even while a turn signal is on.
+    bool dasValid = false;
+    uint8_t dasState4 = 0xFFu;
+    dasStateSnapshot(dasValid, dasState4);
+    const bool turnSignalHold = nagTurnSignalHoldAppliesPure(dasValid, dasState4) &&
+                                nagTurnSignalActiveSnapshot(nowMs);
     humanDecision = nagHumanRuntimeStep(nowMs, tRaw, true, speedValid, speedFresh, motionSpeedRaw,
-                                        visualWarningEpoch, visualWarningEnterMs, visualWarningActive);
+                                        visualWarningEpoch, visualWarningEnterMs, visualWarningActive,
+                                        turnSignalHold);
+    if (!humanDecision.tx && humanDecision.blockReason == MH_BLOCK_TURN_SIGNAL) {
+      // Driver turn signal in AP: no torque at all on this frame. The Mode H
+      // session stays parked in WAIT and resumes on the first frame after the
+      // indicator clears, so nothing is reset here.
+      nagDiagRecordSkip(NAG_SKIP_TURN_SIGNAL, nowMs);
+      return;
+    }
     if (!humanDecision.tx) {
       const bool confirmedStopped = humanDecision.blockReason == MH_BLOCK_STOPPED;
       if (nagModeHUseStopCarrierPure(modeHStopBehavior, confirmedStopped)) {

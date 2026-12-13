@@ -137,10 +137,16 @@ static uint8_t nagHumanVariantSnapshot();
 static void nagHumanRuntimeSetVariant(uint8_t variant);
 static ModeHBaseStepResultPure nagHumanRuntimeStep(uint32_t nowMs, uint16_t sourceRaw,
                                                     bool runAllowed, bool speedValid,
-                                                    bool speedFresh, uint16_t speedRaw);
+                                                    bool speedFresh, uint16_t speedRaw,
+                                                    uint32_t visualWarningEpoch,
+                                                    uint32_t visualWarningEnterMs,
+                                                    bool visualWarningActive,
+                                                    bool turnSignalHold);
 static void nagHumanRuntimeApTransition(bool apActive, bool wasApActive);
 static void nagUpdateApState(const uint8_t* data, uint8_t dlc);
 static void nagUpdateSteering(const uint8_t* data, uint8_t dlc);
+static void nagTurnSignalObserveIndicator(const uint8_t *data, uint8_t dlc, uint32_t now);
+static void nagTurnSignalObserveStalk(uint8_t stalkTurn, uint32_t now);
 static void nagProcessMcpFrame(const struct can_frame& rxf);
 static inline uint8_t readMuxID(const uint8_t *data);
 
@@ -239,6 +245,7 @@ static void evaluateAutoBlinker();
 static void blinkATxTick();
 static bool nagApInjectionGateOpen();
 static void nagApGateSnapshot(bool &validOut, bool &activeOut);
+static void dasStateSnapshot(bool &validOut, uint8_t &state4Out);
 static void handle280(const uint8_t *data);
 static void handle390(const uint8_t *data);
 static void handle921(const uint8_t *data, uint8_t dlc);

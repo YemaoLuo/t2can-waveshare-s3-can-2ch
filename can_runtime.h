@@ -737,6 +737,11 @@ static void canTaskTwai(void* arg) {
         case SUMMON_RADIUS_PHONE_ID_PURE:
           summonRadiusMirrorCanB(f, frameNow);
           break;
+        // VCFRONT_lighting: left/right turn indicator requests. Mode H holds
+        // torque in a WAIT state while either side is active in AP.
+        case NAG_TURN_INDICATOR_ID_PURE:
+          nagTurnSignalObserveIndicator(f.data, f.data_length_code, frameNow);
+          break;
         // Model YL/public-DBC reference: UI_driverAssistMapData road context.
         case 0x238:
           if (activeProfileIsModelS2017() && f.data_length_code == 8u)

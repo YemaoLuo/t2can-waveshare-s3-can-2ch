@@ -250,7 +250,7 @@ class ModeHContracts(unittest.TestCase):
         assert 'modeHRuntimeConfigSnapshot' in a and 'OPPOSITE_STOCK_PER_RX' in a
         assert 'MODE_H_STOCK_DEADBAND_RAW = 5u' in v4
         assert 'MODE_H_NEGATIVE_BIAS_PCT = 80u' in v4
-        for token in ['c.carrierMinRaw = 10u','c.carrierMaxRaw = 60u','c.base.peakMinRaw = 180u','c.base.peakMaxRaw = 260u','c.base.waitMinMs = 900u','c.base.waitMaxMs = 3000u','c.base.refractoryMinMs = 500u','c.base.refractoryMaxMs = 1500u','c.hoPolicy = MH_HO_TIERED_1_2','c.ho1ThresholdRaw = 40u','c.ho2ThresholdRaw = 200u','c.visualRescueEnabled = true']:
+        for token in ['c.carrierMinRaw = 10u','c.carrierMaxRaw = 60u','c.base.peakMinRaw = 180u','c.base.peakMaxRaw = 260u','c.base.waitMinMs = 500u','c.base.waitMaxMs = 1500u','c.base.interactMinMs = 1100u','c.base.interactMaxMs = 1900u','c.base.refractoryMinMs = 400u','c.base.refractoryMaxMs = 900u','c.hoPolicy = MH_HO_TIERED_1_2','c.ho1ThresholdRaw = 40u','c.ho2ThresholdRaw = 200u','c.visualRescueEnabled = true','c.visualRescueDelayMs = 150u']:
             assert token in v4, token
         print('PASS v3.6f1 Mode H Rev.4/dashboard edit-state contract')
 

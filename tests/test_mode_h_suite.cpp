@@ -2,6 +2,8 @@
 #include <cassert>
 #include <cstring>
 #include "../mode_h_pure.h"
+#include "../nag_turn_signal_pure.h"
+#include "../runtime_gate_pure.h"
 #include <cstdint>
 #include <set>
 
@@ -39,10 +41,11 @@ int run() {
   assert(modeHConfigValidPure(d));
   assert(d.carrierMinRaw == 10u && d.carrierMaxRaw == 60u);
   assert(d.base.peakMinRaw == 180u && d.base.peakMaxRaw == 260u);
-  assert(d.base.waitMinMs == 900u && d.base.waitMaxMs == 3000u);
-  assert(d.base.refractoryMinMs == 500u && d.base.refractoryMaxMs == 1500u);
+  assert(d.base.waitMinMs == 500u && d.base.waitMaxMs == 1500u);
+  assert(d.base.interactMinMs == 1100u && d.base.interactMaxMs == 1900u);
+  assert(d.base.refractoryMinMs == 400u && d.base.refractoryMaxMs == 900u);
   assert(d.visualRescueEnabled);
-  assert(d.visualRescueDelayMs == 500u);
+  assert(d.visualRescueDelayMs == 150u);
   assert(d.hoPolicy == MH_HO_TIERED_1_2);
   assert(d.ho1ThresholdRaw == 40u && d.ho2ThresholdRaw == 200u);
   assert(MODE_H_STOCK_DEADBAND_RAW == 5u);
@@ -81,8 +84,9 @@ int run() {
     const auto e = modeHGenerateEventPure(s, d);
     if (e.direction < 0) ++neg; else if (e.direction > 0) ++pos;
     assert(e.peakRaw >= 180u && e.peakRaw <= 260u);
-    assert(e.waitDurationMs >= 900u && e.waitDurationMs <= 3000u);
-    assert(e.refractoryDurationMs >= 500u && e.refractoryDurationMs <= 1500u);
+    assert(e.waitDurationMs >= 500u && e.waitDurationMs <= 1500u);
+    assert(e.interactDurationMs >= 1100u && e.interactDurationMs <= 1900u);
+    assert(e.refractoryDurationMs >= 400u && e.refractoryDurationMs <= 900u);
   }
   assert(neg + pos == 10000);
   assert(neg >= 7800 && neg <= 8200);
@@ -191,16 +195,20 @@ int run() {
   ModeHConfigPure oldDefault = d;
   oldDefault.base.peakMinRaw = 150u;
   oldDefault.base.peakMaxRaw = 210u;
+  oldDefault.base.waitMinMs = 900u;
   oldDefault.base.waitMaxMs = 2000u;
+  oldDefault.base.refractoryMinMs = 500u;
+  oldDefault.base.refractoryMaxMs = 1500u;
   oldDefault.visualRescueEnabled = false;
+  oldDefault.visualRescueDelayMs = 500u;
   assert(modeHMigrateV16DefaultPure(oldDefault));
   assert(oldDefault.base.peakMinRaw == 180u && oldDefault.base.peakMaxRaw == 260u);
-  assert(oldDefault.base.waitMinMs == 900u && oldDefault.base.waitMaxMs == 3000u);
+  assert(oldDefault.base.waitMinMs == 500u && oldDefault.base.waitMaxMs == 1500u);
   assert(oldDefault.visualRescueEnabled);
   assert(oldDefault.hoPolicy == MH_HO_TIERED_1_2);
   assert(oldDefault.ho1ThresholdRaw == 40u && oldDefault.ho2ThresholdRaw == 200u);
 
-  ModeHConfigPure custom = d;
+  ModeHConfigPure custom = oldDefault;
   custom.base.peakMinRaw = 170u;
   custom.base.peakMaxRaw = 230u;
   const ModeHConfigPure customBefore = custom;
@@ -249,8 +257,22 @@ int run() {
 
   ModeHConfigPure config = modeHDefaultConfigPure();
   assert(config.visualRescueEnabled);
-  assert(config.visualRescueDelayMs == 500u);
+  assert(config.visualRescueDelayMs == 150u);
   assert(modeHConfigValidPure(config));
+
+  // The production default now rescues after 0.15 s instead of 0.50 s.
+  {
+    ModeHStatePure fast = {};
+    primeMoving(fast, 0x1000u);
+    auto r = step(fast, config, 100u, 1u, 100u, true);
+    assert(r.phase == MH_WAIT && fast.visualRescuePending);
+    r = step(fast, config, 249u, 1u, 100u, true);
+    assert(r.phase == MH_WAIT && fast.visualRescuePending);
+    r = step(fast, config, 250u, 1u, 100u, true);
+    assert(r.phase == MH_INTERACT);
+  }
+  // The retained timeline below pins the former 0.50 s deadline explicitly.
+  config.visualRescueDelayMs = 500u;
 
   // Disabled Rescue consumes the warning edge without disturbing Rev.4.
   config.visualRescueEnabled = false;
@@ -336,29 +358,41 @@ static void test_v37_defaults_match_the_approved_profile() {
   const ModeHConfigPure defaults = modeHDefaultConfigPure();
   assert(defaults.base.peakMinRaw == 180u);
   assert(defaults.base.peakMaxRaw == 260u);
-  assert(defaults.base.waitMinMs == 900u);
-  assert(defaults.base.waitMaxMs == 3000u);
-  assert(defaults.base.refractoryMinMs == 500u);
-  assert(defaults.base.refractoryMaxMs == 1500u);
+  assert(defaults.base.waitMinMs == 500u);
+  assert(defaults.base.waitMaxMs == 1500u);
+  assert(defaults.base.interactMinMs == 1100u);
+  assert(defaults.base.interactMaxMs == 1900u);
+  assert(defaults.base.refractoryMinMs == 400u);
+  assert(defaults.base.refractoryMaxMs == 900u);
   assert(defaults.carrierMinRaw == 10u);
   assert(defaults.carrierMaxRaw == 60u);
   assert(defaults.hoPolicy == MH_HO_TIERED_1_2);
   assert(defaults.ho1ThresholdRaw == 40u);
   assert(defaults.ho2ThresholdRaw == 200u);
   assert(defaults.visualRescueEnabled);
-  assert(defaults.visualRescueDelayMs == 500u);
+  assert(defaults.visualRescueDelayMs == 150u);
   assert(nagModeHDefaultStopBehaviorPure() == H_STOP_HARD_PAUSE);
 }
 
-static void test_exact_v17_default_migrates() {
+static ModeHConfigPure v17DefaultProfile() {
   ModeHConfigPure old = modeHDefaultConfigPure();
+  old.base.waitMinMs = 900u;
+  old.base.waitMaxMs = 3000u;
+  old.base.refractoryMinMs = 500u;
+  old.base.refractoryMaxMs = 1500u;
+  old.visualRescueDelayMs = 500u;
+  return old;
+}
+
+static void test_exact_v17_default_migrates() {
+  ModeHConfigPure old = v17DefaultProfile();
   old.ho2ThresholdRaw = 175u;
   assert(modeHMigrateV17DefaultPure(old));
   assert(old.ho2ThresholdRaw == 200u);
 }
 
 static void test_custom_v17_profile_is_preserved() {
-  ModeHConfigPure old = modeHDefaultConfigPure();
+  ModeHConfigPure old = v17DefaultProfile();
   old.base.peakMaxRaw = 255u;
   old.ho2ThresholdRaw = 175u;
   assert(!modeHMigrateV17DefaultPure(old));
@@ -366,14 +400,106 @@ static void test_custom_v17_profile_is_preserved() {
   assert(old.ho2ThresholdRaw == 175u);
 }
 
+static void test_previous_default_profile_migrates() {
+  ModeHConfigPure old = v17DefaultProfile();
+  assert(modeHMigrateTurnSignalDefaultPure(old));
+  assert(old.base.waitMinMs == 500u && old.base.waitMaxMs == 1500u);
+  assert(old.base.refractoryMinMs == 400u && old.base.refractoryMaxMs == 900u);
+  assert(old.visualRescueDelayMs == 150u);
+
+  ModeHConfigPure custom = v17DefaultProfile();
+  custom.base.peakMaxRaw = 255u;
+  assert(!modeHMigrateTurnSignalDefaultPure(custom));
+  assert(custom.base.waitMaxMs == 3000u);
+}
+
 int run() {
   test_v37_defaults_match_the_approved_profile();
   test_exact_v17_default_migrates();
   test_custom_v17_profile_is_preserved();
+  test_previous_default_profile_migrates();
   return 0;
   return 0;
 }
 } // namespace case_mode_h_defaults_pure
+
+
+// Coverage origin: AP turn-signal hold (nag_turn_signal_pure.h + Mode H WAIT)
+namespace case_mode_h_turn_signal_pure {
+int run() {
+  // Indicator request decoding.
+  bool active = false;
+  uint8_t idle[8] = {0};
+  uint8_t left[8] = {0x01};
+  uint8_t right[8] = {0x04};
+  uint8_t hazard[8] = {0x10};
+  uint8_t invalid[8] = {0x03};
+  assert(nagTurnIndicatorActivePure(idle, 8, active) && !active);
+  assert(nagTurnIndicatorActivePure(left, 8, active) && active);
+  assert(nagTurnIndicatorActivePure(right, 8, active) && active);
+  assert(nagTurnIndicatorActivePure(hazard, 8, active) && active);
+  assert(!nagTurnIndicatorActivePure(invalid, 8, active));
+  assert(!nagTurnIndicatorActivePure(left, 4, active));
+
+  // Immediate on both edges; a source that stops arriving releases the hold.
+  NagTurnSignalStatePure st = {};
+  nagTurnSignalObserveIndicatorPure(st, true, 1000u);
+  assert(nagTurnSignalActivePure(st, 1010u));
+  nagTurnSignalObserveIndicatorPure(st, false, 1020u);
+  assert(!nagTurnSignalActivePure(st, 1021u));
+  nagTurnSignalObserveStalkPure(st, 3u, 2000u);
+  assert(nagTurnSignalActivePure(st, 2010u));
+  nagTurnSignalObserveStalkPure(st, NAG_TURN_STALK_SNA_PURE, 2020u);
+  assert(!nagTurnSignalActivePure(st, 2030u));
+  nagTurnSignalObserveStalkPure(st, 0u, 2040u);
+  assert(!nagTurnSignalActivePure(st, 2050u));
+  nagTurnSignalObserveIndicatorPure(st, true, 3000u);
+  assert(nagTurnSignalActivePure(st, 3000u + NAG_TURN_SIGNAL_STALE_MS_PURE));
+  assert(!nagTurnSignalActivePure(st, 3000u + NAG_TURN_SIGNAL_STALE_MS_PURE + 1u));
+
+  // AP only: NOA/EAP keeps standard Mode H.
+  assert(nagTurnSignalHoldAppliesPure(true, 3u));
+  assert(nagTurnSignalHoldAppliesPure(true, 4u));
+  assert(nagTurnSignalHoldAppliesPure(true, 6u));
+  assert(!nagTurnSignalHoldAppliesPure(true, 5u));
+  assert(!nagTurnSignalHoldAppliesPure(false, 3u));
+  assert(!nagTurnSignalHoldAppliesPure(true, 0u));
+
+  // Mode H: the hold stops torque at once and resumes it on release.
+  const ModeHConfigPure c = modeHDefaultConfigPure();
+  ModeHStatePure s = {};
+  modeHInitPure(s, 0x12345678u);
+  const uint16_t stock = MODE_H_BASE_TORQUE_CENTER_RAW + 20u;
+  (void)modeHStepPure(s, c, 1000u, stock, true, true, true, 900u);
+  auto r = modeHStepPure(s, c, 1400u, stock, true, true, true, 900u, 0u, 0u, false, true);
+  assert(!r.tx && r.blockReason == MH_BLOCK_TURN_SIGNAL);
+  assert(r.raw == stock && !r.setHo && !r.hoOverrideValid);
+  assert(s.base.phase == MH_WAIT && s.turnSignalHold);
+  r = modeHStepPure(s, c, 1500u, stock, true, true, true, 900u, 0u, 0u, false, true);
+  assert(!r.tx && s.turnSignalHold);
+  r = modeHStepPure(s, c, 1600u, stock, true, true, true, 900u, 0u, 0u, false, false);
+  assert(r.tx && s.base.phase == MH_RAMP_IN && !s.turnSignalHold);
+  r = modeHStepPure(s, c, 1750u, stock, true, true, true, 900u, 0u, 0u, false, false);
+  assert(r.tx && r.raw != stock);
+
+  // A visual warning raised during the hold fires immediately on release.
+  ModeHStatePure v = {};
+  modeHInitPure(v, 0x9ABCDEF0u);
+  (void)modeHStepPure(v, c, 1000u, stock, true, true, true, 900u);
+  r = modeHStepPure(v, c, 1400u, stock, true, true, true, 900u, 7u, 1400u, true, true);
+  assert(!r.tx && v.turnSignalHold);
+  r = modeHStepPure(v, c, 1600u, stock, true, true, true, 900u, 7u, 1400u, true, false);
+  assert(r.tx && v.base.phase == MH_INTERACT);
+
+  // Without the hold the engine is unchanged.
+  ModeHStatePure n = {};
+  modeHInitPure(n, 0x12345678u);
+  (void)modeHStepPure(n, c, 1000u, stock, true, true, true, 900u);
+  r = modeHStepPure(n, c, 1400u, stock, true, true, true, 900u, 0u, 0u, false, false);
+  assert(r.tx && !n.turnSignalHold);
+  return 0;
+}
+} // namespace case_mode_h_turn_signal_pure
 
 int main() {
   if (case_mode_h_single_pure::run()) return 1;
@@ -381,5 +507,6 @@ int main() {
   if (case_mode_h_rev4_pure::run()) return 1;
   if (case_mode_h_visual_rescue_pure::run()) return 1;
   if (case_mode_h_defaults_pure::run()) return 1;
+  if (case_mode_h_turn_signal_pure::run()) return 1;
   return 0;
 }
