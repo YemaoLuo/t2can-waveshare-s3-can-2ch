@@ -1,4 +1,5 @@
 #include "tesla_can_fields_pure.h"
+#include "soft_stalk_lane_change_pure.h"
 #include "vision_speed_control_pure.h"
 #include "tlssc_replay_pure.h"
 #pragma once
@@ -1111,6 +1112,14 @@ static portMUX_TYPE autoLc293Mux = portMUX_INITIALIZER_UNLOCKED;
 static volatile bool uiAutoLaneChangeEnabled = false;
 // b22: independent 0x293 TX target. BOTH preserves b21 behavior.
 static volatile uint8_t uiAutoLaneChangeTargetBus = UI_AUTO_LC_BUS_BOTH_PURE;
+// Light-stalk tap -> full-detent upgrade. Only with AP lane change enabled and
+// only in strict auto steer (DAS state 3). Never in NOA/EAP/FSD.
+static volatile bool uiSoftStalkLaneChangeEnabled = false;
+static SoftStalkLaneChangeStatePure softStalkLaneChangeState = {};
+static volatile uint32_t softStalkLcDetected = 0;
+static volatile uint32_t softStalkLcArmed = 0;
+static volatile uint32_t softStalkLcBlocked = 0;
+static volatile uint32_t softStalkLcLastMs = 0;
 static volatile bool uiAutoLaneChangeStockAValid = false;
 static volatile bool uiAutoLaneChangeStockBValid = false;
 static volatile uint8_t uiAutoLaneChangeStockARaw = 0xFF;
@@ -2165,6 +2174,46 @@ static bool requestBlinkerTx(uint8_t dir, uint8_t source,
   return accepted;
 }
 
+// A light tap from the physical stalk is upgraded to the same full-detent
+// S3XY request used by the explicit AP lane-change button. The request goes
+// through the shared stock-synchronised TX queue, so arbitration with Auto
+// Blinker and the TX barrier stays unchanged.
+static void softStalkLaneChangeObserve(uint8_t turn, uint32_t now) {
+  bool featureEnabled, apLaneChangeEnabled;
+  portENTER_CRITICAL(&autoLc293Mux);
+  featureEnabled = uiSoftStalkLaneChangeEnabled;
+  apLaneChangeEnabled = uiAutoLaneChangeEnabled;
+  portEXIT_CRITICAL(&autoLc293Mux);
+  bool dasValid;
+  uint8_t dasState4;
+  portENTER_CRITICAL(&stateMux);
+  dasValid = dasAutopilotStateValid;
+  dasState4 = dasAutopilotState4;
+  portEXIT_CRITICAL(&stateMux);
+  const bool supported = !activeProfileIsModelS2017() &&
+      activeTurnSignalVariant == TURN_SIGNAL_STALK;
+  bool newTap = false;
+  const bool arm = softStalkLaneChangeObservePure(
+      softStalkLaneChangeState, turn, now, featureEnabled,
+      apLaneChangeEnabled, supported, dasValid, dasState4, newTap);
+  if (!newTap) return;
+  softStalkLcDetected++;
+  softStalkLcLastMs = now;
+  if (!arm) { softStalkLcBlocked++; return; }
+
+  const uint8_t dir = turnToDir(turn);
+  uint32_t eventToken;
+  portENTER_CRITICAL(&blinkAMux);
+  eventToken = blinkerNextEventTokenLocked(s3xyBlinkerEventToken);
+  portEXIT_CRITICAL(&blinkAMux);
+  if (requestBlinkerTx(dir, BLINKER_TX_SOURCE_S3XY_PURE,
+                       eventToken, now, true)) {
+    softStalkLcArmed++;
+  } else {
+    softStalkLcBlocked++;
+  }
+}
+
 // Read a real 0x249, align the injected counter, and atomically consume at
 // most one pending Single-mode request. The caller transmits only after the
 // stock frame has completed, so neither source enters the legacy 20 ms loop.
@@ -2190,7 +2239,9 @@ static BlinkerTxConsumeResultPure observe249AndTakeBlinkerRequest(
   const uint8_t ck = modelS ? data[7] : data[0];
 
   // Mode H holds torque in a WAIT state while this stalk reports a turn signal.
-  nagTurnSignalObserveStalk(turn, (uint32_t)millis());
+  const uint32_t stalkNowMs = (uint32_t)millis();
+  nagTurnSignalObserveStalk(turn, stalkNowMs);
+  softStalkLaneChangeObserve(turn, stalkNowMs);
 
   // The validated Model YL checksum requires all four stock bytes.
   // A short/non-YL frame is still counted/observed, but cannot pass self-test.
@@ -5981,6 +6032,7 @@ static FeatureConfigMigrationPure featureConfigRuntimeSnapshot() {
   portENTER_CRITICAL(&autoLc293Mux);
   config.autoLaneChange.enabled = uiAutoLaneChangeEnabled;
   config.autoLaneChange.bus = uiAutoLaneChangeTargetBus;
+  config.autoLaneChange.softStalkEnabled = uiSoftStalkLaneChangeEnabled;
   portEXIT_CRITICAL(&autoLc293Mux);
   return config;
 }
@@ -6001,7 +6053,12 @@ static bool autoLaneChangeLabCfgPersistCandidate(const FeatureConfigMigrationPur
   if (!featureConfigNvsReadOk || !autoLaneChangeCfgReadOk) return false;
   const uint8_t bytes[3] = {1u, (uint8_t)config.autoLaneChange.enabled,
       config.autoLaneChange.bus};
-  return nvsCheckedWriteBlob("alc293lab", "cfg3282", bytes, sizeof(bytes));
+  if (!nvsCheckedWriteBlob("alc293lab", "cfg3282", bytes, sizeof(bytes))) return false;
+  Preferences p;
+  if (!p.begin("alc293lab", false)) return false;
+  const size_t written = p.putBool("softStalk", config.autoLaneChange.softStalkEnabled);
+  p.end();
+  return written > 0;
 }
 
 static bool autoLaneChangeLabCfgSave() {
@@ -6048,11 +6105,13 @@ static bool autoLaneChangeLabCfgLoadAndMigrate() {
   if (!migrated || !nvsCheckedReadBlob("alc293lab", "cfg3282", bytes, sizeof(bytes), found) ||
       (found && bytes[0] != 1u)) { autoLaneChangeCfgReadOk = false; return false; }
   bool enabled = false;
+  bool softStalk = false;
   uint8_t bus = UI_AUTO_LC_BUS_BOTH_PURE;
   if (!p.begin("alc293lab", true)) { autoLaneChangeCfgReadOk = false; return false; }
   {
     enabled = found ? bytes[1] != 0u : p.getBool("enabled", false);
     bus = found ? bytes[2] : p.getUChar("bus", UI_AUTO_LC_BUS_BOTH_PURE);
+    softStalk = p.getBool("softStalk", false);
     autoLaneChangeCfgReadOk = p.ok(); p.end();
     if (!autoLaneChangeCfgReadOk) return false;
   }
@@ -6061,6 +6120,7 @@ static bool autoLaneChangeLabCfgLoadAndMigrate() {
   portENTER_CRITICAL(&autoLc293Mux);
   uiAutoLaneChangeEnabled = enabled;
   uiAutoLaneChangeTargetBus = bus;
+  uiSoftStalkLaneChangeEnabled = enabled && softStalk;
   portEXIT_CRITICAL(&autoLc293Mux);
   return migrated;
 }

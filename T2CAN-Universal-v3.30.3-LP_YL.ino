@@ -56,6 +56,7 @@
 #include "feature_config_migration_pure.h"
 #include "can_busoff_persistence_pure.h"
 #include "auto_lane_change_enable_pure.h"
+#include "soft_stalk_lane_change_pure.h"
 #include "country_override_pure.h"
 #include "nvs_keep_ble_reset_pure.h"
 #include "tsl9_input_scheduler_pure.h"

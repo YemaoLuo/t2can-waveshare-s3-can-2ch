@@ -54,6 +54,8 @@ struct ProductionUlcConfigPure {
 struct AutoLaneChangeLabConfigPure {
   bool enabled;
   uint8_t bus;
+  // Upgrade a light stalk tap to a full-detent request in AP auto steer only.
+  bool softStalkEnabled;
 };
 
 struct FeatureConfigMigrationPure {

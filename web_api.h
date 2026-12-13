@@ -831,6 +831,11 @@ static String ulcStatsToJson() {
   autoLcLastRaw = uiAutoLaneChangeLastTxRaw;
   autoLcLastMs = uiAutoLaneChangeLastTxMs;
   portEXIT_CRITICAL(&autoLc293Mux);
+  const bool softStalkEnabled = uiSoftStalkLaneChangeEnabled;
+  const uint32_t softStalkDetected = softStalkLcDetected;
+  const uint32_t softStalkArmed = softStalkLcArmed;
+  const uint32_t softStalkBlocked = softStalkLcBlocked;
+  const uint32_t softStalkLastMs = softStalkLcLastMs;
 
   uint8_t state4;
   bool dasStateValid;
@@ -933,6 +938,12 @@ static String ulcStatsToJson() {
   jw.i32("autoLaneChangeLastTxBus", (int32_t)(autoLcLastBus));
   jw.i32("autoLaneChangeLastTxRaw", (int32_t)(autoLcLastRaw));
   jw.u32("autoLaneChangeLastTxAgeMs", (uint32_t)(autoLcLastAge));
+  jw.boolean("autoLaneChangeSoftStalkEnabled", softStalkEnabled);
+  jw.u32("softStalkLaneChangeDetected", softStalkDetected);
+  jw.u32("softStalkLaneChangeArmed", softStalkArmed);
+  jw.u32("softStalkLaneChangeBlocked", softStalkBlocked);
+  jw.u32("softStalkLaneChangeLastAgeMs",
+         softStalkLastMs == 0 ? 999999UL : (uint32_t)(now - softStalkLastMs));
   jw.finish();
   return s;
 }
@@ -4901,14 +4912,19 @@ static void httpAutoLaneChangeLabUpdate() {
   if (!httpRequireLab()) return;
   const bool hasEnabled = server.hasArg("enabled");
   const bool hasBus = server.hasArg("bus");
-  if (!hasEnabled && !hasBus) {
-    server.send(400, "application/json", "{\"ok\":false,\"error\":\"enabled or bus required\"}"); return;
+  const bool hasSoft = server.hasArg("soft");
+  if (!hasEnabled && !hasBus && !hasSoft) {
+    server.send(400, "application/json", "{\"ok\":false,\"error\":\"enabled, bus or soft required\"}"); return;
   }
   FeatureConfigMigrationPure before = featureConfigRuntimeSnapshot();
   bool enabled = before.autoLaneChange.enabled;
+  bool softStalk = before.autoLaneChange.softStalkEnabled;
   uint8_t targetBus = before.autoLaneChange.bus;
   if (hasEnabled && !httpBoolArg("enabled", enabled)) {
     server.send(400, "application/json", "{\"ok\":false,\"error\":\"invalid enabled\"}"); return;
+  }
+  if (hasSoft && !httpBoolArg("soft", softStalk)) {
+    server.send(400, "application/json", "{\"ok\":false,\"error\":\"invalid soft\"}"); return;
   }
   if (hasBus) {
     const String arg = server.arg("bus");
@@ -4918,13 +4934,18 @@ static void httpAutoLaneChangeLabUpdate() {
     targetBus = (uint8_t)arg.toInt();
   }
   FeatureConfigMigrationPure next = before;
-  next.autoLaneChange.enabled = enabled; next.autoLaneChange.bus = targetBus;
+  // The soft-stalk helper only exists while AP lane change itself is enabled.
+  softStalk = softStalk && enabled;
+  next.autoLaneChange.enabled = enabled;
+  next.autoLaneChange.bus = targetBus;
+  next.autoLaneChange.softStalkEnabled = softStalk;
   if (!autoLaneChangeLabCfgPersistCandidate(next)) {
     server.send(500, "application/json", "{\"ok\":false,\"error\":\"NVS write failed\"}"); return;
   }
   portENTER_CRITICAL(&autoLc293Mux);
   uiAutoLaneChangeEnabled = enabled;
   uiAutoLaneChangeTargetBus = targetBus;
+  uiSoftStalkLaneChangeEnabled = softStalk;
   portEXIT_CRITICAL(&autoLc293Mux);
 
   server.send(200, "application/json", ulcStatsToJson());
