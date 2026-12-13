@@ -479,8 +479,10 @@ static void canTaskMcp(void* arg) {
         lab3f8FrameRxEpoch = countryRxEpoch;
         injectDriverAssistControl(stock);
       }
-      if (activeProfileIsModelS2017() && partyId == 0x045u && rxf.can_dlc == 8u)
+      if (activeProfileIsModelS2017() && partyId == 0x045u && rxf.can_dlc == 8u) {
+        softStalkLaneChangeObserveFrame(rxf.data, rxf.can_dlc, frameNow);
         handle249OnCanA(rxf.data, rxf.can_dlc);
+      }
       if (activeProfileIsModelS2017() && partyId == 0x3EEu && rxf.can_dlc == 8u) {
         // Reuse payload policies; all 3EE transmit helpers select physical CAN A.
         twai_message_t stock = {};
@@ -517,8 +519,11 @@ static void canTaskMcp(void* arg) {
           (void)nagProcessTsl9Mcp(rxf);
         if (partyId == UI_POWERTRAIN_ID && rxf.can_dlc == 8 && activeProfilePedalMapSupported())
           handlePedalMap334OnCanA(rxf);
-        if (partyId == LEFTSTALK_ID && rxf.can_dlc >= 3 && activeTurnSignalVariant == TURN_SIGNAL_STALK)
-          handle249OnCanA(rxf.data, rxf.can_dlc);
+        if (partyId == LEFTSTALK_ID && rxf.can_dlc >= 3) {
+          softStalkLaneChangeObserveFrame(rxf.data, rxf.can_dlc, frameNow);
+          if (activeTurnSignalVariant == TURN_SIGNAL_STALK)
+            handle249OnCanA(rxf.data, rxf.can_dlc);
+        }
         if (partyId == VCLEFT_SWITCH_ID && rxf.can_dlc >= 8 && activeTurnSignalVariant == TURN_SIGNAL_STALKLESS)
           handle3C2OnCanA(rxf);
         if (partyId == VCLEFT_SWITCH_ID && rxf.can_dlc >= 8 &&
@@ -689,6 +694,7 @@ static void canTaskTwai(void* arg) {
           if (activeProfileUsesYlTopology() && activeProfilePedalMapSupported()) handlePedalMap334OnCanB(f);
           break;
         case LEFTSTALK_ID:
+          softStalkLaneChangeObserveFrame(f.data, f.data_length_code, frameNow);
           if (activeProfileIsYl() && activeTurnSignalVariant == TURN_SIGNAL_STALK && f.data_length_code >= 3)
             handle249OnCanB(f.data, f.data_length_code);
           break;

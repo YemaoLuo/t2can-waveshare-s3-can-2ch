@@ -18,6 +18,15 @@
 
 static constexpr uint32_t SOFT_STALK_LC_DEBOUNCE_MS_PURE = 800u;
 
+enum SoftStalkLcBlockPure : uint8_t {
+  SOFT_LC_BLOCK_NONE = 0,
+  SOFT_LC_BLOCK_FEATURE_OFF = 1,
+  SOFT_LC_BLOCK_ALC_OFF = 2,
+  SOFT_LC_BLOCK_UNSUPPORTED = 3,
+  SOFT_LC_BLOCK_DAS = 4,
+  SOFT_LC_BLOCK_TX = 5
+};
+
 struct SoftStalkLaneChangeStatePure {
   uint8_t lastDir;       // direction of the last observed light tap
   uint32_t lastTriggerMs;
@@ -29,9 +38,16 @@ static inline void softStalkLaneChangeResetPure(SoftStalkLaneChangeStatePure &s)
 }
 
 static inline uint8_t softStalkLaneChangeLightTurnDirPure(uint8_t turn) {
-  if (turn == 6u) return 1u;   // STALK_DOWN_1 -> left
-  if (turn == 2u) return 2u;   // STALK_UP_1   -> right
+  // YL captures use 6/2; Model S/X and some body-bus captures use 1/2.
+  if (turn == 6u || turn == 1u) return 1u;   // left light tap
+  if (turn == 2u) return 2u;                 // right light tap
   return 0u;
+}
+
+// AP covers both AUTOSTEER (3) and AUTOSTEER-RESTRICTED (4). NOA (5) and FSD
+// (6) are deliberately excluded so their lane-change logic is untouched.
+static inline bool softStalkLaneChangeDasAllowsPure(bool dasValid, uint8_t dasState4) {
+  return dasValid && (dasState4 == 3u || dasState4 == 4u);
 }
 
 // Returns true exactly once per light tap when all gates are open. The caller
@@ -52,6 +68,6 @@ static inline bool softStalkLaneChangeObservePure(
   s.lastTriggerMs = now;
   newTapOut = true;
   if (!featureEnabled || !apLaneChangeEnabled || !stalkSupported) return false;
-  // Strict autosteer only: NOA(5), EAP and FSD states are left untouched.
-  return dasStateAutosteerPure(dasValid, dasState4);
+  // AP autosteer only: NOA(5), EAP and FSD states are left untouched.
+  return softStalkLaneChangeDasAllowsPure(dasValid, dasState4);
 }

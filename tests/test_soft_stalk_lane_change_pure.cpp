@@ -13,6 +13,7 @@ static bool observe(SoftStalkLaneChangeStatePure &s, uint8_t turn, uint32_t now,
 
 int main() {
   assert(softStalkLaneChangeLightTurnDirPure(6u) == 1u);
+  assert(softStalkLaneChangeLightTurnDirPure(1u) == 1u);
   assert(softStalkLaneChangeLightTurnDirPure(2u) == 2u);
   assert(softStalkLaneChangeLightTurnDirPure(8u) == 0u);
   assert(softStalkLaneChangeLightTurnDirPure(4u) == 0u);
@@ -25,7 +26,7 @@ int main() {
   const uint8_t lightLeft = 6u;
   assert(!observe(s, lightLeft, 1000u, true, true, true, true, 5u));  // NOA
   s = {};
-  assert(!observe(s, lightLeft, 1000u, true, true, true, true, 4u));
+  assert(observe(s, lightLeft, 1000u, true, true, true, true, 4u));  // AUTOSTEER-RESTRICTED
   s = {};
   assert(!observe(s, lightLeft, 1000u, true, true, true, true, 6u));  // FSD/EAP
   s = {};

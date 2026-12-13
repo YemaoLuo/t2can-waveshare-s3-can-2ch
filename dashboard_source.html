@@ -877,6 +877,10 @@ body.t2-2027 .panel{scroll-padding-bottom:calc(100px + env(safe-area-inset-botto
 <div class="r"><span class="rk2">Last forced TX</span><span id="labAutoLcLast">—</span></div>
 <div class="r"><span class="rk2">Soft-stalk AP gate</span><span id="labSoftStalkLcState">—</span></div>
 <div class="r"><span class="rk2">Soft-tap detect / arm / blocked</span><span id="labSoftStalkLcStats">—</span></div>
+<div class="r"><span class="rk2">Soft-stalk raw turn / DAS state</span><span id="labSoftStalkLcRaw">—</span></div>
+<div class="r"><span class="rk2">0x249 nibbles seen</span><span id="labSoftStalkLcMask">—</span></div>
+<div class="r"><span class="rk2">Last soft-stalk block</span><span id="labSoftStalkLcBlock">—</span></div>
+
 
 </div>
 </section>
@@ -1236,7 +1240,7 @@ async function fetchLab(prefetched=null){try{const s=prefetched||await jget('/ap
   if($('lab3f8CanBRaw'))$('lab3f8CanBRaw').textContent=s.driverAssistRawB||'—';
   const autoLcOn=!!s.autoLaneChangeEnabled,autoLcGate=!!s.autoLaneChangeGateOpen,autoLcTargetBus=Number(s.autoLaneChangeTargetBus)||3;
   if($('labAutoLaneChangeToggle'))$('labAutoLaneChangeToggle').checked=autoLcOn;
-  const softStalkOn=!!s.autoLaneChangeSoftStalkEnabled;const softEl=$('labSoftStalkLaneChangeToggle');if(softEl){softEl.checked=softStalkOn;softEl.disabled=!autoLcOn}if($('labSoftStalkLcState'))$('labSoftStalkLcState').textContent=!autoLcOn?'OFF · ALC DISABLED':(softStalkOn?'ARMED · AUTOSTEER':'OFF');if($('labSoftStalkLcStats'))$('labSoftStalkLcStats').textContent=(s.softStalkLaneChangeDetected||0)+' / '+(s.softStalkLaneChangeArmed||0)+' / '+(s.softStalkLaneChangeBlocked||0);
+  const softStalkOn=!!s.autoLaneChangeSoftStalkEnabled;const softEl=$('labSoftStalkLaneChangeToggle');if(softEl){softEl.checked=softStalkOn;softEl.disabled=!autoLcOn}if($('labSoftStalkLcState'))$('labSoftStalkLcState').textContent=!autoLcOn?'OFF · ALC DISABLED':(softStalkOn?'ARMED · AUTOSTEER':'OFF');if($('labSoftStalkLcStats'))$('labSoftStalkLcStats').textContent=(s.softStalkLaneChangeDetected||0)+' / '+(s.softStalkLaneChangeArmed||0)+' / '+(s.softStalkLaneChangeBlocked||0);if($('labSoftStalkLcRaw'))$('labSoftStalkLcRaw').textContent=(s.softStalkLaneChangeRawLast>=0?String(s.softStalkLaneChangeRawLast):'—')+' / '+(s.softStalkLaneChangeDasState>=0?String(s.softStalkLaneChangeDasState):'—')+(s.softStalkLaneChangeDasValid?'':' (STALE)');if($('labSoftStalkLcMask'))$('labSoftStalkLcMask').textContent='0x'+Number(s.softStalkLaneChangeSeenMask||0).toString(16).toUpperCase();if($('labSoftStalkLcBlock'))$('labSoftStalkLcBlock').textContent=s.softStalkLaneChangeBlock||'NONE';
   const autoLcBusSel=$('labAutoLaneChangeBus');if(autoLcBusSel){const oa=autoLcBusSel.querySelector('option[value="1"]'),ob=autoLcBusSel.querySelector('option[value="2"]'),both=autoLcBusSel.querySelector('option[value="3"]');if(oa)oa.textContent='CAN A · '+canAName;if(ob)ob.textContent='CAN B · '+canBName;if(both)both.textContent='BOTH · A + B';autoLcBusSel.value=String(autoLcTargetBus)}
   if($('labAutoLcGate')){$('labAutoLcGate').textContent=autoLcGate?'OPEN · AP':(autoLcOn?'BLOCKED':'OFF');$('labAutoLcGate').className='labValueV '+(autoLcGate?'good':'')}
   const autoLcRawName=v=>Number(v)===0?'OFF':Number(v)===1?'ON':Number(v)===3?'SNA':('RAW '+String(v));

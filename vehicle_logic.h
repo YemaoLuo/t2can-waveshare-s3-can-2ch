@@ -1120,6 +1120,11 @@ static volatile uint32_t softStalkLcDetected = 0;
 static volatile uint32_t softStalkLcArmed = 0;
 static volatile uint32_t softStalkLcBlocked = 0;
 static volatile uint32_t softStalkLcLastMs = 0;
+static volatile uint8_t softStalkLcRawLast = 0xFFu;
+static volatile uint8_t softStalkLcDasLast = 0xFFu;
+static volatile bool softStalkLcDasValid = false;
+static volatile uint32_t softStalkLcSeenMask = 0;
+static volatile uint8_t softStalkLcLastReason = SOFT_LC_BLOCK_NONE;
 static volatile bool uiAutoLaneChangeStockAValid = false;
 static volatile bool uiAutoLaneChangeStockBValid = false;
 static volatile uint8_t uiAutoLaneChangeStockARaw = 0xFF;
@@ -2174,6 +2179,20 @@ static bool requestBlinkerTx(uint8_t dir, uint8_t source,
   return accepted;
 }
 
+static void softStalkLaneChangeObserve(uint8_t turn, uint32_t now);
+
+// Decode the stock 0x249 turn nibble at the raw CAN entry point. This is
+// intentionally independent of the blinker transport-variant gate so a light
+// tap is still seen when the profile has no explicit stalk variant selected.
+static void softStalkLaneChangeObserveFrame(const uint8_t *data, uint8_t dlc,
+                                            uint32_t now) {
+  if (!data || dlc < 3u) return;
+  const bool modelS = activeProfileIsModelS2017();
+  const uint8_t rawTurn = modelS ? (data[2] & 3u) : (data[2] & 0x0Fu);
+  const uint8_t turn = modelS && rawTurn == 1u ? STALK_DOWN_1 : rawTurn;
+  softStalkLaneChangeObserve(turn, now);
+}
+
 // A light tap from the physical stalk is upgraded to the same full-detent
 // S3XY request used by the explicit AP lane-change button. The request goes
 // through the shared stock-synchronised TX queue, so arbitration with Auto
@@ -2190,8 +2209,16 @@ static void softStalkLaneChangeObserve(uint8_t turn, uint32_t now) {
   dasValid = dasAutopilotStateValid;
   dasState4 = dasAutopilotState4;
   portEXIT_CRITICAL(&stateMux);
+  // Stalkless cars have no 0x249 to act on; UNSET still allows detection so a
+  // profile that has not been explicitly configured is not silently blind.
   const bool supported = !activeProfileIsModelS2017() &&
-      activeTurnSignalVariant == TURN_SIGNAL_STALK;
+      activeTurnSignalVariant != TURN_SIGNAL_STALKLESS;
+  // Raw observation is recorded on every frame so WebUI can show what the
+  // detector actually saw even while all gates are closed.
+  softStalkLcRawLast = turn;
+  softStalkLcDasLast = dasState4;
+  softStalkLcDasValid = dasValid;
+  if (turn < 16u) softStalkLcSeenMask |= (1u << turn);
   bool newTap = false;
   const bool arm = softStalkLaneChangeObservePure(
       softStalkLaneChangeState, turn, now, featureEnabled,
@@ -2199,9 +2226,16 @@ static void softStalkLaneChangeObserve(uint8_t turn, uint32_t now) {
   if (!newTap) return;
   softStalkLcDetected++;
   softStalkLcLastMs = now;
-  if (!arm) { softStalkLcBlocked++; return; }
+  if (!arm) {
+    softStalkLcBlocked++;
+    softStalkLcLastReason = !featureEnabled ? SOFT_LC_BLOCK_FEATURE_OFF
+        : !apLaneChangeEnabled ? SOFT_LC_BLOCK_ALC_OFF
+        : !supported ? SOFT_LC_BLOCK_UNSUPPORTED
+        : SOFT_LC_BLOCK_DAS;
+    return;
+  }
 
-  const uint8_t dir = turnToDir(turn);
+  const uint8_t dir = softStalkLaneChangeLightTurnDirPure(turn);
   uint32_t eventToken;
   portENTER_CRITICAL(&blinkAMux);
   eventToken = blinkerNextEventTokenLocked(s3xyBlinkerEventToken);
@@ -2209,8 +2243,10 @@ static void softStalkLaneChangeObserve(uint8_t turn, uint32_t now) {
   if (requestBlinkerTx(dir, BLINKER_TX_SOURCE_S3XY_PURE,
                        eventToken, now, true)) {
     softStalkLcArmed++;
+    softStalkLcLastReason = SOFT_LC_BLOCK_NONE;
   } else {
     softStalkLcBlocked++;
+    softStalkLcLastReason = SOFT_LC_BLOCK_TX;
   }
 }
 
@@ -2241,7 +2277,6 @@ static BlinkerTxConsumeResultPure observe249AndTakeBlinkerRequest(
   // Mode H holds torque in a WAIT state while this stalk reports a turn signal.
   const uint32_t stalkNowMs = (uint32_t)millis();
   nagTurnSignalObserveStalk(turn, stalkNowMs);
-  softStalkLaneChangeObserve(turn, stalkNowMs);
 
   // The validated Model YL checksum requires all four stock bytes.
   // A short/non-YL frame is still counted/observed, but cannot pass self-test.
