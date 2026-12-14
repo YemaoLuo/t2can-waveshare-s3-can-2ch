@@ -445,14 +445,23 @@ static constexpr uint16_t MODE_H_CARRIER_MAX_ALLOWED_RAW = 80u; // 0.80 Nm
 static constexpr uint16_t MODE_H_STOCK_DEADBAND_RAW = 5u;       // ±0.05 Nm -> stock passthrough
 static constexpr uint16_t MODE_H_VISUAL_RESCUE_MAX_DELAY_MS = 2000u;
 static constexpr uint8_t MODE_H_NEGATIVE_BIAS_PCT = 80u;
+// A rescue push is a full-strength, single-direction event: it always uses the
+// top of the configured primary envelope plus a bounded boost, and it ramps in
+// over a short fixed window instead of stepping to the peak inside one frame.
+static constexpr uint16_t MODE_H_VISUAL_RESCUE_BOOST_RAW = 20u;  // +0.20 Nm
+static constexpr uint16_t MODE_H_VISUAL_RESCUE_RAMP_MS = 160u;   // 0.16 s
 
+// The DAS Hands-On warning set is wider than the legacy 3-5 visual range: the
+// escalated (red, "please turn the steering wheel") states 6 and 9-10 are
+// warnings as well, exactly as the TSL9 warning assistance already treats them.
 static inline bool modeHVisualWarningActivePure(uint8_t handsOnState) {
-  return handsOnState >= 3u && handsOnState <= 5u;
+  return (handsOnState >= 3u && handsOnState <= 6u) ||
+         (handsOnState >= 9u && handsOnState <= 10u);
 }
 
 static inline bool modeHVisualWarningEdgePure(
     uint8_t previousHandsOnState, uint8_t handsOnState) {
-  return previousHandsOnState < 3u &&
+  return !modeHVisualWarningActivePure(previousHandsOnState) &&
          modeHVisualWarningActivePure(handsOnState);
 }
 
@@ -478,6 +487,10 @@ struct ModeHStatePure {
   uint32_t visualRescuePendingSinceMs;
   uint32_t visualRescueCount;
   bool visualRescuePending;
+  // True while the running event was started by a visual-warning rescue. It
+  // keeps the rescue from re-arming on top of its own event and is cleared once
+  // that event has run out.
+  bool visualRescueEvent;
   // AP turn-signal hold: WAIT with zero injected torque while the driver has
   // an indicator on. The event session survives, so torque resumes on the
   // first frame after the indicator clears.
