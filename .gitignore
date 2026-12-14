@@ -4,6 +4,8 @@
 build/
 build_2ch/
 build_waveshare/
+build_variants/
+Final-Build/
 
 # Downloaded tooling and Python cache
 tools/bin/

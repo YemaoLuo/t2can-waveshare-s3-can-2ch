@@ -17,6 +17,15 @@
 // Returning to IDLE re-arms for the next tap.
 
 static constexpr uint32_t SOFT_STALK_LC_DEBOUNCE_MS_PURE = 800u;
+// The upgrade is transmitted as a short full-detent burst that rides on the
+// live stock 0x249 stream. One single overlay frame is not enough when the
+// physical stalk is still held in the light detent, because the real SCCM
+// keeps publishing its own light-detent frames at 50 Hz.
+static constexpr uint32_t SOFT_STALK_LC_BURST_MS_PURE = 200u;
+// A real 0x249 on the bus makes the 0x3F5 indicator fallback redundant, and
+// 0x3F5 cannot tell a light tap from a full detent (it would double count and
+// would re-arm on a manual heavy press).
+static constexpr uint32_t SOFT_STALK_LC_STALK_LIVE_MS_PURE = 1000u;
 
 enum SoftStalkLcBlockPure : uint8_t {
   SOFT_LC_BLOCK_NONE = 0,
@@ -24,7 +33,13 @@ enum SoftStalkLcBlockPure : uint8_t {
   SOFT_LC_BLOCK_ALC_OFF = 2,
   SOFT_LC_BLOCK_UNSUPPORTED = 3,
   SOFT_LC_BLOCK_DAS = 4,
-  SOFT_LC_BLOCK_TX = 5
+  SOFT_LC_BLOCK_TX = 5,
+  SOFT_LC_BLOCK_NO_STOCK = 6
+};
+
+struct SoftStalkLaneChangeBurstPure {
+  uint8_t dir;        // 1 = left, 2 = right, 0 = idle
+  uint32_t untilMs;
 };
 
 struct SoftStalkLaneChangeStatePure {
@@ -123,4 +138,55 @@ static inline bool softStalkLaneChangeObserveIndicatorPure(
   newTapOut = true;
   if (!featureEnabled || !apLaneChangeEnabled || !stalkSupported) return false;
   return softStalkLaneChangeDasAllowsPure(dasValid, dasState4);
+}
+
+static inline uint8_t softStalkLaneChangeFullDetentDirPure(uint8_t turn) {
+  if (turn == 8u) return 1u;   // DOWN_2 = full left
+  if (turn == 4u) return 2u;   // UP_2   = full right
+  return 0u;
+}
+
+static inline uint8_t softStalkLaneChangeFullDetentTurnPure(uint8_t dir) {
+  if (dir == 1u) return 8u;
+  if (dir == 2u) return 4u;
+  return 0u;
+}
+
+// The 0x3F5 fallback may only drive the detector while no real 0x249 stalk
+// frame has been seen recently. Otherwise the same physical tap is counted
+// twice and a manual heavy press is mistaken for a light tap.
+static inline bool softStalkLaneChangeFallbackAllowedPure(uint32_t now,
+                                                          uint32_t lastStalkMs) {
+  if (lastStalkMs == 0u) return true;
+  return (uint32_t)(now - lastStalkMs) > SOFT_STALK_LC_STALK_LIVE_MS_PURE;
+}
+
+static inline void softStalkBurstArmPure(SoftStalkLaneChangeBurstPure &b,
+                                         uint8_t dir, uint32_t now) {
+  b.dir = (dir == 1u || dir == 2u) ? dir : 0u;
+  b.untilMs = b.dir ? (now + SOFT_STALK_LC_BURST_MS_PURE) : 0u;
+}
+
+static inline void softStalkBurstClearPure(SoftStalkLaneChangeBurstPure &b) {
+  b.dir = 0u;
+  b.untilMs = 0u;
+}
+
+// One overlay frame per live stock frame while the burst window is open.
+// The burst stops early when the driver reaches the full detent themselves,
+// when AP leaves auto steer, or when the bus no longer carries stock 0x249.
+static inline bool softStalkBurstShouldSendPure(SoftStalkLaneChangeBurstPure &b,
+                                                uint32_t now, uint8_t stockTurn,
+                                                bool dasAllows, bool busFresh) {
+  if (b.dir == 0u) return false;
+  if (!dasAllows || (int32_t)(b.untilMs - now) <= 0) {
+    softStalkBurstClearPure(b);
+    return false;
+  }
+  if (!busFresh) return false;
+  if (softStalkLaneChangeFullDetentDirPure(stockTurn) == b.dir) {
+    softStalkBurstClearPure(b);
+    return false;
+  }
+  return true;
 }

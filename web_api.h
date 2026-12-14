@@ -841,6 +841,13 @@ static String ulcStatsToJson() {
   const bool softStalkDasValid = softStalkLcDasValid;
   const uint32_t softStalkSeenMask = softStalkLcSeenMask;
   const uint8_t softStalkBlockCode = softStalkLcLastReason;
+  const uint32_t softStalkTxOk = softStalkLcTxOk;
+  const uint32_t softStalkTxFail = softStalkLcTxFail;
+  const uint8_t softStalkLastBus = softStalkLcLastBus;
+  uint8_t softStalkBurstDir;
+  portENTER_CRITICAL(&blinkAMux);
+  softStalkBurstDir = softStalkLcBurst.dir;
+  portEXIT_CRITICAL(&blinkAMux);
 
   uint8_t state4;
   bool dasStateValid;
@@ -954,12 +961,19 @@ static String ulcStatsToJson() {
   jw.boolean("softStalkLaneChangeDasValid", softStalkDasValid);
   jw.u32("softStalkLaneChangeSeenMask", softStalkSeenMask);
   jw.u32("softStalkLaneChangeBlockCode", (uint32_t)softStalkBlockCode);
+  jw.u32("softStalkLaneChangeTxOk", softStalkTxOk);
+  jw.u32("softStalkLaneChangeTxFail", softStalkTxFail);
+  jw.string("softStalkLaneChangeTxBus",
+            softStalkLastBus == 1u ? "CAN_A" :
+            softStalkLastBus == 2u ? "CAN_B" : "NONE");
+  jw.u32("softStalkLaneChangeBurstDir", (uint32_t)softStalkBurstDir);
   jw.string("softStalkLaneChangeBlock",
             softStalkBlockCode == SOFT_LC_BLOCK_FEATURE_OFF ? "FEATURE_OFF" :
             softStalkBlockCode == SOFT_LC_BLOCK_ALC_OFF ? "ALC_OFF" :
             softStalkBlockCode == SOFT_LC_BLOCK_UNSUPPORTED ? "UNSUPPORTED_PROFILE" :
             softStalkBlockCode == SOFT_LC_BLOCK_DAS ? "NOT_AP_AUTOSTEER" :
-            softStalkBlockCode == SOFT_LC_BLOCK_TX ? "TX_REJECTED" : "NONE");
+            softStalkBlockCode == SOFT_LC_BLOCK_TX ? "TX_REJECTED" :
+            softStalkBlockCode == SOFT_LC_BLOCK_NO_STOCK ? "NO_STOCK_0x249" : "NONE");
   jw.finish();
   return s;
 }

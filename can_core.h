@@ -1847,9 +1847,17 @@ static void nagTurnSignalObserveIndicator(const uint8_t *data, uint8_t dlc,
   // Party+Chassis profiles may not see a usable Body 0x249 stalk frame.
   // Decode every valid 0x3F5 frame so idle/hazard releases re-arm the next
   // tap; invalid payloads leave the previous edge latch untouched.
+  // The indicator is only a fallback: while a real 0x249 is live the stalk
+  // owns the tap, because 0x3F5 cannot tell a light tap from a full detent
+  // and would double count and re-arm on a manual heavy press.
   uint8_t dir = 0u;
-  if (softStalkLaneChangeIndicatorDecodePure(data, dlc, dir))
-    softStalkLaneChangeObserveIndicator(dir, now);
+  if (softStalkLaneChangeIndicatorDecodePure(data, dlc, dir)) {
+    if (softStalkLaneChangeFallbackAllowedPure(now, stalk249LastSeenAny()))
+      softStalkLaneChangeObserveIndicator(dir, now);
+    else
+      // Keep the indicator latch cleared so the next fallback tap is a fresh edge.
+      softStalkLaneChangeObserveIndicator(0u, now);
+  }
 }
 
 static void nagTurnSignalObserveStalk(uint8_t stalkTurn, uint32_t now) {

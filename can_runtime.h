@@ -510,8 +510,13 @@ static void canTaskMcp(void* arg) {
       // UNSET, so do not require TURN_SIGNAL_STALK for that topology.
       if (!activeProfileIsModelS2017() && partyId == LEFTSTALK_ID && rxf.can_dlc >= 3) {
         softStalkLaneChangeObserveFrame(rxf.data, rxf.can_dlc, frameNow);
+        // A Party tap can still carry 0x249 on some legacy 3/Y cars. Run the
+        // stock-synchronised overlay only when CAN B does not already own it,
+        // so the same physical frame is never consumed on both buses.
+        const bool partyRoute = activeCanAIsParty() &&
+            !stalk249FreshOnBus(1u, frameNow);
         if (!activeProfileUsesYlTopology() &&
-            (activeCanAIsParty() ||
+            (partyRoute ||
              (activeCanAIsBody() &&
               activeTurnSignalVariant == TURN_SIGNAL_STALK))) {
           handle249OnCanA(rxf.data, rxf.can_dlc);
@@ -704,11 +709,21 @@ static void canTaskTwai(void* arg) {
           // numeric 0x334 that happens to exist on Chassis CAN.
           if (activeProfileUsesYlTopology() && activeProfilePedalMapSupported()) handlePedalMap334OnCanB(f);
           break;
-        case LEFTSTALK_ID:
+        case LEFTSTALK_ID: {
           softStalkLaneChangeObserveFrame(f.data, f.data_length_code, frameNow);
-          if (activeProfileIsYl() && activeTurnSignalVariant == TURN_SIGNAL_STALK && f.data_length_code >= 3)
+          // Party+Chassis legacy 3/Y carries 0x249 on Chassis CAN B, so the
+          // stock-synchronised overlay and the soft-stalk burst must run here
+          // too. Body+Chassis keeps its CAN-A route untouched, and YL keeps
+          // its explicit turn-variant gate.
+          const bool ylRoute = activeProfileIsYl() &&
+              activeTurnSignalVariant == TURN_SIGNAL_STALK;
+          const bool chassisRoute = !activeProfileIsModelS2017() &&
+              !activeProfileIsYl() &&
+              !stalk249FreshOnBus(0u, frameNow);
+          if (f.data_length_code >= 3 && (ylRoute || chassisRoute))
             handle249OnCanB(f.data, f.data_length_code);
           break;
+        }
         case VCLEFT_SWITCH_ID:
           if (activeProfileIsYl() && f.data_length_code >= 8)
             handleDriverWindowLab3C2CanB(f);

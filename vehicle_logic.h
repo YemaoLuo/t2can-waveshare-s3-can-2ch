@@ -744,6 +744,12 @@ static volatile uint8_t realTurn = 0;
 static volatile uint8_t realCksum = 0;
 static volatile bool cksumSelfTest = true;
 static volatile bool seen249 = false;
+// Last time a real 0x249 was decoded on each physical bus. Index 0 = CAN A,
+// index 1 = CAN B. TX routing and the soft-stalk burst must follow the bus that
+// actually carries the stock frame instead of assuming YL (CAN B) or
+// Body+Chassis (CAN A).
+static volatile uint32_t stalk249LastSeenMs[2] = {0, 0};
+static constexpr uint32_t STALK249_FRESH_MS = 500;
 // Model S Auto Blinker uses its own CAN-B template; S3XY keeps CAN A.
 static bool modelS238Valid = false;
 static uint8_t modelS238Stock[8] = {};
@@ -1127,6 +1133,10 @@ static volatile uint8_t softStalkLcDasLast = 0xFFu;
 static volatile bool softStalkLcDasValid = false;
 static volatile uint32_t softStalkLcSeenMask = 0;
 static volatile uint8_t softStalkLcLastReason = SOFT_LC_BLOCK_NONE;
+static SoftStalkLaneChangeBurstPure softStalkLcBurst = {};
+static volatile uint32_t softStalkLcTxOk = 0;
+static volatile uint32_t softStalkLcTxFail = 0;
+static volatile uint8_t softStalkLcLastBus = 0;  // 0 none, 1 CAN A, 2 CAN B
 static volatile bool uiAutoLaneChangeStockAValid = false;
 static volatile bool uiAutoLaneChangeStockBValid = false;
 static volatile uint8_t uiAutoLaneChangeStockARaw = 0xFF;
@@ -2200,9 +2210,10 @@ static void softStalkLaneChangeObserveFrame(const uint8_t *data, uint8_t dlc,
 }
 
 // A light tap from the physical stalk is upgraded to the same full-detent
-// S3XY request used by the explicit AP lane-change button. The request goes
-// through the shared stock-synchronised TX queue, so arbitration with Auto
-// Blinker and the TX barrier stays unchanged.
+// S3XY request used by the explicit AP lane-change button. The upgrade is
+// transmitted as a full-detent burst on the live stock 0x249 stream, so it
+// stays aligned with the real SCCM frames and the Auto Blinker arbitration
+// still sees the stock-synchronised TX barrier.
 static void softStalkLaneChangeProcessTap(
     uint8_t dir, uint32_t now, bool featureEnabled, bool apLaneChangeEnabled,
     bool supported, bool newTap, bool arm) {
@@ -2218,18 +2229,76 @@ static void softStalkLaneChangeProcessTap(
     return;
   }
 
-  uint32_t eventToken;
+  // The upgrade is sent as a dedicated full-detent burst that rides on the
+  // live stock 0x249 stream of whichever bus carries it. The shared Single-mode
+  // queue cannot be used here: it only consumes while the physical stalk is
+  // idle, and during a light tap the stalk is deliberately not idle.
   portENTER_CRITICAL(&blinkAMux);
-  eventToken = blinkerNextEventTokenLocked(s3xyBlinkerEventToken);
+  softStalkBurstArmPure(softStalkLcBurst, dir, now);
   portEXIT_CRITICAL(&blinkAMux);
-  if (requestBlinkerTx(dir, BLINKER_TX_SOURCE_S3XY_PURE,
-                       eventToken, now, true, true)) {
-    softStalkLcArmed++;
-    softStalkLcLastReason = SOFT_LC_BLOCK_NONE;
-  } else {
-    softStalkLcBlocked++;
-    softStalkLcLastReason = SOFT_LC_BLOCK_TX;
+  softStalkLcArmed++;
+  softStalkLcLastReason = SOFT_LC_BLOCK_NONE;
+}
+
+// Last time a real 0x249 was decoded on either physical bus.
+static uint32_t stalk249LastSeenAny() {
+  portENTER_CRITICAL(&blinkAMux);
+  const uint32_t a = stalk249LastSeenMs[0];
+  const uint32_t b = stalk249LastSeenMs[1];
+  portEXIT_CRITICAL(&blinkAMux);
+  return a > b ? a : b;
+}
+
+static bool stalk249FreshOnBus(uint8_t bus, uint32_t now) {
+  if (bus > 1u) return false;
+  portENTER_CRITICAL(&blinkAMux);
+  const uint32_t last = stalk249LastSeenMs[bus];
+  portEXIT_CRITICAL(&blinkAMux);
+  return last != 0u && (uint32_t)(now - last) <= STALK249_FRESH_MS;
+}
+
+// Emit one full-detent overlay per live stock frame while the burst window is
+// open. The physical stalk may still sit in the light detent, so the burst
+// must not wait for an idle stalk frame.
+static void softStalkBurstService(const uint8_t *data, uint8_t dlc, uint8_t bus,
+                                  uint32_t now) {
+  if (!data || dlc < 3u || bus > 1u) return;
+  if (activeProfileIsModelS2017()) return;
+  portENTER_CRITICAL(&blinkAMux);
+  if (softStalkLcBurst.dir == 0u) {
+    portEXIT_CRITICAL(&blinkAMux);
+    return;
   }
+  portEXIT_CRITICAL(&blinkAMux);
+
+  bool dasValid;
+  uint8_t dasState4;
+  portENTER_CRITICAL(&stateMux);
+  dasValid = dasAutopilotStateValid;
+  dasState4 = dasAutopilotState4;
+  portEXIT_CRITICAL(&stateMux);
+  const bool dasAllows = softStalkLaneChangeDasAllowsPure(dasValid, dasState4);
+  const bool busFresh = stalk249FreshOnBus(bus, now);
+  const uint8_t stockTurn = data[2] & 0x0Fu;
+
+  bool send = false;
+  uint8_t dir = 0u;
+  portENTER_CRITICAL(&blinkAMux);
+  send = softStalkBurstShouldSendPure(softStalkLcBurst, now, stockTurn,
+                                      dasAllows, busFresh);
+  dir = softStalkLcBurst.dir;
+  portEXIT_CRITICAL(&blinkAMux);
+  if (!send || dir == 0u) return;
+
+  const uint8_t turn = softStalkLaneChangeFullDetentTurnPure(dir);
+  const uint32_t txEpoch = canTxEpochSnapshot();
+  const uint8_t before = blinkerTxLastResult;
+  if (bus == 1u) sendStalkFrameCanB(turn, txEpoch, true);
+  else sendStalkFrameCanA(turn, txEpoch, true);
+  softStalkLcLastBus = (uint8_t)(bus + 1u);
+  if (blinkerTxLastResult == 2u) softStalkLcTxOk++;
+  else if (blinkerTxLastResult != before || blinkerTxLastResult == 3u ||
+           blinkerTxLastResult == 4u) softStalkLcTxFail++;
 }
 
 static void softStalkLaneChangeObserve(uint8_t turn, uint32_t now) {
@@ -2295,7 +2364,7 @@ static void softStalkLaneChangeObserveIndicator(uint8_t dir, uint32_t now) {
 // most one pending Single-mode request. The caller transmits only after the
 // stock frame has completed, so neither source enters the legacy 20 ms loop.
 static BlinkerTxConsumeResultPure observe249AndTakeBlinkerRequest(
-    const uint8_t *data, uint8_t dlc) {
+    const uint8_t *data, uint8_t dlc, uint8_t bus) {
   BlinkerTxConsumeResultPure consumed = {};
   if (activeProfileIsModelS2017() &&
       (dlc != 8u || modelS2017StalkCrc(data) != data[7])) return consumed;
@@ -2304,6 +2373,7 @@ static BlinkerTxConsumeResultPure observe249AndTakeBlinkerRequest(
   realDlc = safeDlc;
   memset(realRaw249, 0, sizeof(realRaw249));
   if (safeDlc) memcpy(realRaw249, data, safeDlc);
+  if (bus < 2u) stalk249LastSeenMs[bus] = (uint32_t)millis();
 
   portEXIT_CRITICAL(&blinkAMux);
 
@@ -2355,11 +2425,12 @@ static BlinkerTxConsumeResultPure observe249AndTakeBlinkerRequest(
 // only when a fresh shared request was consumed above.
 static void handle249OnCanB(const uint8_t *data, uint8_t dlc) {
   const BlinkerTxConsumeResultPure request =
-      observe249AndTakeBlinkerRequest(data, dlc);
+      observe249AndTakeBlinkerRequest(data, dlc, 1u);
   if (request.transmit) {
     sendStalkFrameCanB(dirToTurn(request.dir, request.fullDetent), canTxEpochSnapshot(),
                        request.source == BLINKER_TX_SOURCE_S3XY_PURE);
   }
+  softStalkBurstService(data, dlc, 1u, (uint32_t)millis());
 }
 
 static uint8_t stalkFrameSource(bool directUser) {
@@ -2369,10 +2440,17 @@ static uint8_t stalkFrameSource(bool directUser) {
 
 static bool stalkFrameSnapshot(uint8_t &counter, uint8_t stockTemplate[4]) {
   bool haveStockTemplate = false;
+  const uint32_t now = (uint32_t)millis();
   portENTER_CRITICAL(&blinkAMux);
   counter = (blinkACounter + 1u) & 0x0Fu;
   blinkACounter = counter;
-  haveStockTemplate = seen249 && realDlc >= 4u;
+  const uint32_t lastA = stalk249LastSeenMs[0];
+  const uint32_t lastB = stalk249LastSeenMs[1];
+  const uint32_t last = lastA > lastB ? lastA : lastB;
+  // A stale template must never be replayed: the rolling counter and the
+  // checksum table entry would no longer line up with the live stream.
+  haveStockTemplate = seen249 && realDlc >= 4u && last != 0u &&
+      (uint32_t)(now - last) <= STALK249_FRESH_MS;
   if (haveStockTemplate) memcpy(stockTemplate, realRaw249, 4u);
   portEXIT_CRITICAL(&blinkAMux);
   return haveStockTemplate;
@@ -2498,11 +2576,12 @@ static void handleModelS238OnCanB(const uint8_t *data, uint8_t dlc) {
 
 static void handle249OnCanA(const uint8_t *data, uint8_t dlc) {
   const BlinkerTxConsumeResultPure request =
-      observe249AndTakeBlinkerRequest(data, dlc);
+      observe249AndTakeBlinkerRequest(data, dlc, 0u);
   if (request.transmit) {
     sendStalkFrameCanA(dirToTurn(request.dir, request.fullDetent), canTxEpochSnapshot(),
                        request.source == BLINKER_TX_SOURCE_S3XY_PURE);
   }
+  softStalkBurstService(data, dlc, 0u, (uint32_t)millis());
 }
 
 static void sendStalkFrameCanA(uint8_t turn, uint32_t txEpoch, bool directUser) {
@@ -3236,6 +3315,9 @@ static void blinkATxTick() {
   else if (activeCanAIsBody() || activeCanAIsParty() ||
            activeProfileIsModelS2017())
     sendStalkFrameCanA(turn, txEpoch, directUser);
+  else if (stalk249FreshOnBus(1u, now)) sendStalkFrameCanB(turn, txEpoch, directUser);
+  else if (stalk249FreshOnBus(0u, now)) sendStalkFrameCanA(turn, txEpoch, directUser);
+  else stalkFrameRecordBlocked(turn, directUser);
 }
 
 // Legacy 0x3F8 ULC injection remains removed; LAB provides only the

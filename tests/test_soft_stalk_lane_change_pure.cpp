@@ -84,6 +84,39 @@ int main() {
       indicators, 0u, 4900u, true, true, true, true, 3u, newTap) && !newTap);
   assert(softStalkLaneChangeObserveIndicatorPure(
       indicators, 1u, 5000u, true, true, true, true, 3u, newTap) && newTap);
+  // Full-detent direction helpers.
+  assert(softStalkLaneChangeFullDetentDirPure(8u) == 1u);
+  assert(softStalkLaneChangeFullDetentDirPure(4u) == 2u);
+  assert(softStalkLaneChangeFullDetentDirPure(6u) == 0u);
+  assert(softStalkLaneChangeFullDetentTurnPure(1u) == 8u);
+  assert(softStalkLaneChangeFullDetentTurnPure(2u) == 4u);
+  assert(softStalkLaneChangeFullDetentTurnPure(0u) == 0u);
+
+  // The 0x3F5 fallback is only allowed while no real 0x249 is on the bus.
+  assert(softStalkLaneChangeFallbackAllowedPure(5000u, 0u));
+  assert(!softStalkLaneChangeFallbackAllowedPure(5000u, 4500u));
+  assert(softStalkLaneChangeFallbackAllowedPure(5000u, 3000u));
+
+  // Burst: one overlay per live stock frame, stopped by a manual full detent,
+  // by leaving auto steer, by a stale bus, or by the burst window.
+  SoftStalkLaneChangeBurstPure b = {};
+  softStalkBurstArmPure(b, 2u, 1000u);
+  assert(b.dir == 2u);
+  assert(softStalkBurstShouldSendPure(b, 1010u, 2u, true, true));   // stalk at light detent
+  assert(softStalkBurstShouldSendPure(b, 1020u, 0u, true, true));   // stalk back to idle
+  assert(!softStalkBurstShouldSendPure(b, 1030u, 4u, true, true)); // driver did it
+  assert(b.dir == 0u);
+  softStalkBurstArmPure(b, 1u, 2000u);
+  assert(!softStalkBurstShouldSendPure(b, 2010u, 6u, false, true)); // left auto steer
+  assert(b.dir == 0u);
+  softStalkBurstArmPure(b, 1u, 3000u);
+  assert(!softStalkBurstShouldSendPure(b, 3010u, 6u, true, false)); // no stock on bus
+  assert(b.dir == 1u);
+  assert(!softStalkBurstShouldSendPure(b, 3000u + SOFT_STALK_LC_BURST_MS_PURE + 1u,
+                                       6u, true, true));
+  assert(b.dir == 0u);
+  softStalkBurstArmPure(b, 0u, 4000u);
+  assert(b.dir == 0u && !softStalkBurstShouldSendPure(b, 4010u, 0u, true, true));
 
   std::printf("soft stalk lane change gating: PASS\n");
   return 0;
