@@ -2002,7 +2002,19 @@ static void nagProcessMcpFrame(const struct can_frame& rxf) {
   nagApGateSnapshot(apValid, apActiveForNag);
   const NagSkipReasonPure eligibility = nagEligibilityReasonPure(
       en, bootDelayPassed, canSeen, isOurs, ho, apValid, apActiveForNag, ignoreApState);
-  if (eligibility != NAG_SKIP_NONE) {
+  // The DAS red warning ("please turn the steering wheel") has to be answered
+  // by the Mode H rescue even when the torque frame reports Hands-On >= 2: our
+  // own high-torque frames carry HO=2, and that self-inflicted closure would
+  // otherwise cancel the very event that clears the warning. Every other gate
+  // closure keeps its established behaviour.
+  bool visualWarningUp = false;
+  portENTER_CRITICAL(&nagCtxMux);
+  visualWarningUp = nagCtx.visualWarningActive;
+  portEXIT_CRITICAL(&nagCtxMux);
+  const bool rescueHold = modeNow == MODE_H &&
+                          eligibility == NAG_SKIP_HANDS_ON &&
+                          visualWarningUp;
+  if (eligibility != NAG_SKIP_NONE && !rescueHold) {
     // A real gate closure cancels a Mode H event. A local self-echo is merely
     // ignored and must not tear down the live event session.
     if (modeNow == MODE_H && eligibility != NAG_SKIP_SELF_FRAME)

@@ -248,9 +248,15 @@ int run() {
   assert(!modeHVisualWarningActivePure(2u));
   assert(modeHVisualWarningActivePure(3u));
   assert(modeHVisualWarningActivePure(5u));
-  assert(!modeHVisualWarningActivePure(6u));
+  // The escalated red "please turn the steering wheel" states are warnings too.
+  assert(modeHVisualWarningActivePure(6u));
+  assert(modeHVisualWarningActivePure(9u));
+  assert(modeHVisualWarningActivePure(10u));
+  assert(!modeHVisualWarningActivePure(7u));
+  assert(!modeHVisualWarningActivePure(11u));
   assert(modeHVisualWarningEdgePure(2u, 3u));
   assert(modeHVisualWarningEdgePure(0u, 5u));
+  assert(modeHVisualWarningEdgePure(0u, 6u));
   assert(!modeHVisualWarningEdgePure(3u, 4u));
   assert(!modeHVisualWarningEdgePure(5u, 2u));
   assert(!modeHVisualWarningEdgePure(6u, 3u));
@@ -297,8 +303,11 @@ int run() {
   assert(!result.carrier && !state.visualRescuePending);
   assert(state.visualRescueCount == 1u);
   assert(state.base.eventCount == 1u);
+  // A rescue always uses the top of the configured envelope plus the bounded
+  // boost, and it never exceeds the absolute allowed peak.
   const uint16_t peak = state.base.event.peakRaw;
-  assert(peak >= config.base.peakMinRaw && peak <= config.base.peakMaxRaw);
+  assert(peak == config.base.peakMaxRaw + MODE_H_VISUAL_RESCUE_BOOST_RAW);
+  assert(peak <= MODE_H_BASE_PEAK_ALLOWED_MAX_RAW);
   assert(result.raw == (state.base.event.direction < 0 ? center - peak : center + peak));
 
   // Clearing below 3 before the deadline cancels the pending rescue. The old
@@ -311,8 +320,8 @@ int run() {
   result = step(state, config, 700u, 7u, 100u, true);
   assert(result.phase != MH_INTERACT && state.visualRescueCount == 0u);
 
-  // 3 -> 4 -> 5 keeps one warning epoch. Once fired, it cannot retrigger even
-  // if the ordinary event engine later returns to WAIT while the warning stays.
+  // 3 -> 4 -> 5 keeps one warning epoch. Once fired, the rescue owns the phase
+  // until its plateau ends and cannot retrigger on top of its own event.
   primeMoving(state, 0x1004u);
   (void)step(state, config, 100u, 11u, 100u, true);
   (void)step(state, config, 600u, 11u, 100u, true);

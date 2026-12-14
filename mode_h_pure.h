@@ -445,14 +445,26 @@ static constexpr uint16_t MODE_H_CARRIER_MAX_ALLOWED_RAW = 80u; // 0.80 Nm
 static constexpr uint16_t MODE_H_STOCK_DEADBAND_RAW = 5u;       // ±0.05 Nm -> stock passthrough
 static constexpr uint16_t MODE_H_VISUAL_RESCUE_MAX_DELAY_MS = 2000u;
 static constexpr uint8_t MODE_H_NEGATIVE_BIAS_PCT = 80u;
+// A rescue push is a deliberate answer to the red warning, not a random human
+// interaction: it always uses the top of the configured primary envelope plus
+// a bounded boost, and it never uses the weak correction shape.
+static constexpr uint16_t MODE_H_VISUAL_RESCUE_BOOST_RAW = 20u;  // +0.20 Nm
+// While the red warning stays up the rescue re-arms after this cooldown, so a
+// single weak attempt cannot leave the warning stuck on screen.
+static constexpr uint32_t MODE_H_VISUAL_RESCUE_REARM_MS = 1000u;
 
+// The DAS Hands-On warning set is wider than the legacy 3-5 range: the
+// escalated red "please turn the steering wheel" states 6 and 9-10 are
+// warnings as well, exactly as the TSL9 warning and scroll assistance already
+// treat them (tsl9InputWarningStatePure / tsl9ScrollWarningStatePure).
 static inline bool modeHVisualWarningActivePure(uint8_t handsOnState) {
-  return handsOnState >= 3u && handsOnState <= 5u;
+  return (handsOnState >= 3u && handsOnState <= 6u) ||
+         (handsOnState >= 9u && handsOnState <= 10u);
 }
 
 static inline bool modeHVisualWarningEdgePure(
     uint8_t previousHandsOnState, uint8_t handsOnState) {
-  return previousHandsOnState < 3u &&
+  return !modeHVisualWarningActivePure(previousHandsOnState) &&
          modeHVisualWarningActivePure(handsOnState);
 }
 
@@ -478,6 +490,12 @@ struct ModeHStatePure {
   uint32_t visualRescuePendingSinceMs;
   uint32_t visualRescueCount;
   bool visualRescuePending;
+  // When the last rescue event delivered its torque. The rescue re-arms while
+  // the red warning stays up.
+  uint32_t visualRescueLastMs;
+  // True while the running event is a rescue. It keeps the rescue from
+  // re-arming on top of its own event.
+  bool visualRescueEvent;
   // AP turn-signal hold: WAIT with zero injected torque while the driver has
   // an indicator on. The event session survives, so torque resumes on the
   // first frame after the indicator clears.
@@ -583,6 +601,7 @@ static inline void modeHResetRuntimePure(ModeHStatePure &s, uint8_t phase) {
   const uint32_t carrierRng = s.carrierRngState;
   const uint32_t visualWarningEpochSeen = s.visualWarningEpochSeen;
   const uint32_t visualRescueCount = s.visualRescueCount;
+  const uint32_t visualRescueLastMs = s.visualRescueLastMs;
   modeHBaseResetRuntimePure(s.base, phase);
   s.carrierRngState = modeHSanitizeSeedPure(carrierRng);
   s.lastCarrierMagnitudeRaw = 0u;
@@ -591,8 +610,10 @@ static inline void modeHResetRuntimePure(ModeHStatePure &s, uint8_t phase) {
   s.rampOutTargetValid = false;
   s.visualWarningEpochSeen = visualWarningEpochSeen;
   s.visualRescueCount = visualRescueCount;
+  s.visualRescueLastMs = visualRescueLastMs;
   s.visualRescuePendingSinceMs = 0u;
   s.visualRescuePending = false;
+  s.visualRescueEvent = false;
   s.turnSignalHold = false;
 }
 
@@ -602,12 +623,16 @@ static inline void modeHReseedPure(ModeHStatePure &s, uint32_t seed) {
   const uint32_t correction = s.base.correctionCount;
   const uint32_t visualWarningEpochSeen = s.visualWarningEpochSeen;
   const uint32_t visualRescueCount = s.visualRescueCount;
+  const uint32_t visualRescueLastMs = s.visualRescueLastMs;
+  const bool visualRescueEvent = s.visualRescueEvent;
   modeHInitPure(s, seed);
   s.base.eventCount = events;
   s.base.simpleCount = simple;
   s.base.correctionCount = correction;
   s.visualWarningEpochSeen = visualWarningEpochSeen;
   s.visualRescueCount = visualRescueCount;
+  s.visualRescueLastMs = visualRescueLastMs;
+  s.visualRescueEvent = visualRescueEvent;
 }
 
 static inline ModeHBaseEventPure modeHGenerateEventPure(
@@ -648,20 +673,30 @@ static inline void modeHBeginWaitPure(
 static inline void modeHBeginVisualRescuePeakPure(
     ModeHStatePure &s, const ModeHConfigPure &c, uint32_t nowMs) {
   s.base.event = modeHGenerateEventPure(s, c);
+  // A rescue is a deliberate answer to the red warning, not a random human
+  // interaction: it uses the top of the configured primary envelope plus a
+  // bounded boost, and it never uses the weak correction shape that would
+  // ramp back to a small opposite-direction torque while the warning is up.
+  uint16_t peak = (uint16_t)(c.base.peakMaxRaw + MODE_H_VISUAL_RESCUE_BOOST_RAW);
+  if (peak > MODE_H_BASE_PEAK_ALLOWED_MAX_RAW)
+    peak = MODE_H_BASE_PEAK_ALLOWED_MAX_RAW;
+  if (peak < c.base.peakMinRaw) peak = c.base.peakMinRaw;
+  s.base.event.peakRaw = peak;
+  s.base.event.type = MH_EVENT_SIMPLE;
   s.base.eventValid = true;
   s.base.phase = MH_INTERACT;
   s.base.phaseStartMs = nowMs;
   s.base.eventStartMs = nowMs;
   if (s.base.sessionStartMs == 0u) s.base.sessionStartMs = nowMs;
   s.base.eventCount++;
-  if (s.base.event.type == MH_EVENT_CORRECTION) s.base.correctionCount++;
-  else s.base.simpleCount++;
+  s.base.simpleCount++;
   s.base.carrier = false;
   s.lastCarrierApplied = false;
   s.rampOutTargetValid = false;
   s.visualRescuePending = false;
   s.visualRescuePendingSinceMs = 0u;
   s.visualRescueCount++;
+  s.visualRescueEvent = true;
 }
 
 // AP turn-signal hold: drop into WAIT with zero injected torque. The event
@@ -720,12 +755,24 @@ static inline bool modeHUpdateVisualRescuePure(
   } else if (!c.visualRescueEnabled || !visualWarningActive) {
     s.visualRescuePending = false;
     s.visualRescuePendingSinceMs = 0u;
+  } else if (!s.visualRescuePending && !s.visualRescueEvent) {
+    // The red warning is still up but the previous attempt already delivered
+    // its torque. Re-arm after the cooldown so a single weak attempt cannot
+    // leave the warning stuck on screen.
+    const uint32_t sinceLast = s.visualRescueLastMs == 0u
+        ? MODE_H_VISUAL_RESCUE_REARM_MS
+        : (uint32_t)(nowMs - s.visualRescueLastMs);
+    if (sinceLast >= MODE_H_VISUAL_RESCUE_REARM_MS) {
+      s.visualRescuePending = true;
+      s.visualRescuePendingSinceMs = nowMs;
+    }
   }
 
   if (!s.visualRescuePending) return false;
   const uint32_t elapsed = (uint32_t)(nowMs - s.visualRescuePendingSinceMs);
   if (elapsed < c.visualRescueDelayMs) return false;
   modeHBeginVisualRescuePeakPure(s, c, nowMs);
+  s.visualRescueLastMs = nowMs;
   return true;
 }
 
@@ -856,6 +903,11 @@ static inline ModeHBaseStepResultPure modeHStepPure(
       break;
     }
   }
+
+  // The rescue owns the phase until its plateau ends; only then may the
+  // rescue re-arm on the still visible red warning.
+  if (s.visualRescueEvent && s.base.phase != MH_INTERACT)
+    s.visualRescueEvent = false;
 
   const uint32_t elapsed = (uint32_t)(nowMs - s.base.phaseStartMs);
   uint16_t raw = sourceRaw;
